@@ -1,0 +1,21 @@
+# Output of scripts/create-espocrm-vms.py (contains plain-text passwords)
+*.xlsx
+*.xls
+~$*
+
+# Licensed extension packages (e.g. Advanced Pack)
+*.zip
+
+# Secrets and keys
+.env
+.env.*
+!example.env
+*.pem
+*.key
+*.pfx
+id_rsa*
+id_ed25519*
+
+# Python
+__pycache__/
+.venv/
