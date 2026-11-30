@@ -16,6 +16,8 @@ custom app param overrides EspoCRM's regular-users-only rule), so the admin must
 first login. The users in TRAINING_USERS are created with
 random passwords and 2FA set up; their passwords and TOTP secrets go to the "Users" sheet.
 The system language is set with --language (EspoCRM code such as fr_FR; default en_US).
+By default, adminUpgrade is enabled in data/config-internal.php; pass
+--no-manual-upgrade to leave the installer configuration unchanged.
 By default the installer uses the latest available EspoCRM FPM image. A specific
 10.x.y version is pinned in Docker Compose; change the image tags before using
 command.sh upgrade to move versions.
@@ -153,7 +155,8 @@ def parse_language(value: str) -> str:
     raise argparse.ArgumentTypeError("must be an EspoCRM language code such as en_US, fr_FR or es_ES")
 
 
-def build_install_script(public_ip: str, username: str, password: str, version: str) -> str:
+def build_install_script(public_ip: str, username: str, password: str, version: str,
+                         manual_upgrade: bool = True) -> str:
     lines = [
         "#!/bin/bash",
         "set -e",
@@ -184,10 +187,53 @@ bash -n install.sh""")
         f"bash install.sh -y --domain={shlex.quote(public_ip)} "
         f"--admin-username={shlex.quote(username)} --admin-password={shlex.quote(password)}"
     )
+    if manual_upgrade:
+        lines.append(build_manual_upgrade_script())
     lines.append(build_admin_2fa_script())
+    if manual_upgrade:
+        lines.append("echo ESPOCRM_MANUAL_UPGRADE_CONFIGURED")
     if version != "latest":
         lines.append(f"echo ESPOCRM_INSTALLER_FINISHED={version}")
     return "\n".join(lines)
+
+
+def build_manual_upgrade_script() -> str:
+    return r"""docker exec -i -u root espocrm php <<'ESPO_EOF'
+<?php
+$path = '/var/www/html/data/config-internal.php';
+$source = file_get_contents($path);
+if ($source === false || !preg_match('/\A<\?php\s+return\s+(?:\[|array\s*\()/s', $source) ||
+    !preg_match('/([\]\)])\s*;\s*\z/', $source, $end, PREG_OFFSET_CAPTURE)) {
+    throw new RuntimeException('Unexpected internal config format');
+}
+$config = include $path;
+if (!is_array($config)) {
+    throw new RuntimeException('Internal config must return an array');
+}
+$separator = $config && !preg_match('/,\s*[\]\)]\s*;\s*\z/', $source) ? ',' : '';
+$updated = substr_replace($source, $separator . "\n  'adminUpgrade' => true\n", $end[1][1], 0);
+$tmp = tempnam(dirname($path), '.config-');
+if ($tmp === false) {
+    throw new RuntimeException('Could not create temporary internal config');
+}
+try {
+    if (file_put_contents($tmp, $updated, LOCK_EX) !== strlen($updated)) {
+        throw new RuntimeException('Could not write temporary internal config');
+    }
+    $config['adminUpgrade'] = true;
+    if (serialize(include $tmp) !== serialize($config)) {
+        throw new RuntimeException('Internal config verification failed');
+    }
+    if (!chmod($tmp, fileperms($path) & 07777) || !chown($tmp, fileowner($path)) ||
+        !chgrp($tmp, filegroup($path)) || !rename($tmp, $path)) {
+        throw new RuntimeException('Could not replace internal config');
+    }
+} finally {
+    if (file_exists($tmp)) {
+        unlink($tmp);
+    }
+}
+ESPO_EOF"""
 
 
 def build_admin_2fa_script() -> str:
@@ -308,7 +354,8 @@ def provision(name: str, args: argparse.Namespace, location: str, subnet_id: str
         az("vm", "open-port", "-g", args.resource_group, "-n", name, "--port", "80", "--priority", "1010")
 
         password = new_password()
-        script = build_install_script(row["public_ip"], args.espo_admin_username, password, args.espo_version)
+        script = build_install_script(row["public_ip"], args.espo_admin_username, password, args.espo_version,
+                                      args.manual_upgrade)
         log(name, f"installing EspoCRM {args.espo_version} (takes several minutes)")
         output = az("vm", "run-command", "invoke", "-g", args.resource_group, "-n", name,
                     "--command-id", "RunShellScript", "--scripts", script,
@@ -317,6 +364,10 @@ def provision(name: str, args: argparse.Namespace, location: str, subnet_id: str
         if args.espo_version != "latest" and f"ESPOCRM_INSTALLER_FINISHED={args.espo_version}" not in output.splitlines():
             tail = "\n".join(output.splitlines()[-15:]).replace(password, "[REDACTED]")
             raise RuntimeError(f"EspoCRM installer did not finish successfully:\n{tail}")
+
+        if args.manual_upgrade and "ESPOCRM_MANUAL_UPGRADE_CONFIGURED" not in output.splitlines():
+            tail = "\n".join(output.splitlines()[-15:]).replace(password, "[REDACTED]")
+            raise RuntimeError(f"Manual upgrade configuration did not finish successfully:\n{tail}")
 
         if not wait_for_http(row["url"]):
             tail = "\n".join(output.splitlines()[-15:]).replace(password, "[REDACTED]")
@@ -388,6 +439,8 @@ def main() -> int:
                    help="EspoCRM 10.x.y version to pin (default: latest available image)")
     p.add_argument("--language", type=parse_language, default="en_US",
                    help="EspoCRM system language code, e.g. en_US, fr_FR, es_ES (default: en_US)")
+    p.add_argument("--manual-upgrade", action=argparse.BooleanOptionalAction, default=True,
+                   help="enable adminUpgrade in the internal config (default: enabled; use --no-manual-upgrade to skip)")
     p.add_argument("--extension", action="append", default=[], type=Path,
                    help="extension zip to install after EspoCRM (repeatable, installed in the given order)")
     p.add_argument("-o", "--output", help="Excel file (default: espocrm-vms-<timestamp>.xlsx)")
