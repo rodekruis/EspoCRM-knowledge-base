@@ -1,7 +1,15 @@
-# Back-end Customization of espoCRM
+# EspoCRM customizations
 
-This part of the documentation is for **Developers** only.
+Developer-focused examples and guides for extending EspoCRM. The examples include custom PHP classes, metadata, and client-side code; adapt them to your instance and back up existing files before applying changes.
 
-* [Duplication check](duplication/dupecheck.md): Documentation about how to use a custom field for duplicate check
-* [Global Filter](globalFilters/globalFilter.md): Documentation about how to create a custom global filter for all users
-* Make custom [entities and fields "non-deletable"](entities_nondeletable.md)
+## Guides and examples
+
+- [Conditional options](conditionalOptions/README.md) — scripts and instructions for dependent enum options, including CSV-based cascading selections.
+- [Duplicate checking](duplication/dupecheck.md) — add duplicate checks for custom fields, with an example implementation for Contacts.
+- [Field validation](fieldValidation/fieldValidation.md) — customize a field view to validate values with a regular expression.
+- [Global filters](globalFilters/globalFilter.md) — create a custom primary filter that is available to all users.
+- [Non-deletable entities and fields](entities_nondeletable.md) — mark custom entities or fields as non-custom so they cannot be deleted in the interface.
+
+## Data retention exports
+
+The [data retention folder](dataRetention/) contains CSV exports for a BPMN flowchart and a report. A copy of the BPMN flowchart export is also available at the [customization root](Export_BpmnFlowchart_DataRetention.csv).
