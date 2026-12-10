@@ -1,0 +1,10 @@
+{
+    "name": "Report Runtime Filter All",
+    "version": "1.0.1",
+    "acceptableVersions": [
+        ">=10.0.0"
+    ],
+    "releaseDate": "2026-12-10",
+    "author": "Red Cross",
+    "description": "Adds an 'All' (no filter) option to Date/DateTime runtime filters in Advanced Pack reports and Report dashlets, and makes it the starting value instead of 'Current Year'."
+}

@@ -1,0 +1,7 @@
+{
+    "reportRuntimeFilterAll": {
+        "className": "Espo\\Modules\\ReportRuntimeFilterAll\\Classes\\ConsoleCommands\\ReportRuntimeFilterAll",
+        "listed": true,
+        "allowedFlags": ["dryRun"]
+    }
+}
