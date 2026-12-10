@@ -1,0 +1,150 @@
+<?php
+
+namespace Espo\Modules\ReportCreatedAtEver\Tools;
+
+use Espo\Core\Utils\Config;
+use Espo\Core\Utils\Config\ConfigWriter;
+use Espo\Core\Utils\Json;
+use Espo\Entities\DashboardTemplate;
+use Espo\Entities\Portal;
+use Espo\Entities\Preferences;
+use Espo\ORM\Entity;
+use Espo\ORM\EntityManager;
+use Espo\ORM\Name\Attribute;
+use stdClass;
+
+/**
+ * Changes the createdAt runtime filter of Report dashlets from "Current Year" to "Ever" in every stored dashboard:
+ * users' own dashboards, dashboard templates, portal dashboards and the default dashboard for new users.
+ */
+class DashletMigrator
+{
+    private const FIELD = 'createdAt';
+
+    public function __construct(
+        private EntityManager $entityManager,
+        private Config $config,
+        private ConfigWriter $configWriter,
+    ) {}
+
+    /**
+     * @return string[] Report lines; the last one contains the total.
+     */
+    public function run(bool $dryRun = false): array
+    {
+        $lines = [];
+        $total = 0;
+
+        foreach ($this->getPreferencesIdList() as $id) {
+            $preferences = $this->entityManager->getEntityById(Preferences::ENTITY_TYPE, $id);
+
+            if ($preferences) {
+                $total += $this->processEntity($preferences, "User preferences $id", $dryRun, $lines);
+            }
+        }
+
+        foreach ([DashboardTemplate::ENTITY_TYPE, Portal::ENTITY_TYPE] as $entityType) {
+            foreach ($this->entityManager->getRDBRepository($entityType)->find() as $entity) {
+                $total += $this->processEntity($entity, "$entityType {$entity->getId()}", $dryRun, $lines);
+            }
+        }
+
+        $count = 0;
+        $default = $this->migrate($this->config->get('dashletsOptions'), $count);
+
+        if ($count) {
+            $lines[] = "Default dashboard (Settings): $count dashlet(s).";
+
+            if (!$dryRun) {
+                $this->configWriter->set('dashletsOptions', $default);
+                $this->configWriter->save();
+            }
+
+            $total += $count;
+        }
+
+        $lines[] = ($dryRun ? "Dry run, nothing saved. Would change: " : "Changed: ") . "$total dashlet(s).";
+
+        return $lines;
+    }
+
+    /**
+     * @return string[]
+     */
+    private function getPreferencesIdList(): array
+    {
+        $query = $this->entityManager->getQueryBuilder()
+            ->select()
+            ->from(Preferences::ENTITY_TYPE)
+            ->select([Attribute::ID])
+            ->build();
+
+        $sth = $this->entityManager->getQueryExecutor()->execute($query);
+
+        $idList = [];
+
+        while ($row = $sth->fetch()) {
+            $idList[] = $row[Attribute::ID];
+        }
+
+        return $idList;
+    }
+
+    /**
+     * @param string[] $lines
+     */
+    private function processEntity(Entity $entity, string $label, bool $dryRun, array &$lines): int
+    {
+        $count = 0;
+        $options = $this->migrate($entity->get('dashletsOptions'), $count);
+
+        if (!$count) {
+            return 0;
+        }
+
+        $lines[] = "$label: $count dashlet(s).";
+
+        if (!$dryRun) {
+            $entity->set('dashletsOptions', $options);
+            $this->entityManager->saveEntity($entity);
+        }
+
+        return $count;
+    }
+
+    /**
+     * Returns a changed copy of the dashlet options, in the same form (object or array) as given.
+     */
+    private function migrate(mixed $dashletsOptions, int &$count): mixed
+    {
+        if (!$dashletsOptions instanceof stdClass && !is_array($dashletsOptions)) {
+            return $dashletsOptions;
+        }
+
+        $data = Json::decode(Json::encode($dashletsOptions));
+
+        if (!$data instanceof stdClass) {
+            return $dashletsOptions;
+        }
+
+        foreach (get_object_vars($data) as $options) {
+            // Only Report dashlets have a reportId.
+            if (!$options instanceof stdClass || empty($options->reportId)) {
+                continue;
+            }
+
+            $filter = $options->filtersData->{self::FIELD} ?? null;
+
+            if ($filter instanceof stdClass && ($filter->type ?? null) === 'currentYear') {
+                $filter->type = 'ever';
+                $count++;
+            }
+        }
+
+        if (!$count) {
+            return $dashletsOptions;
+        }
+
+        return is_array($dashletsOptions) ? Json::decode(Json::encode($data), true) : $data;
+    }
+}

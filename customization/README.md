@@ -8,6 +8,7 @@ Developer-focused examples and guides for extending EspoCRM. The examples includ
 - [Duplicate checking](duplication/dupecheck.md) — add duplicate checks for custom fields, with an example implementation for Contacts.
 - [Field validation](fieldValidation/fieldValidation.md) — customize a field view to validate values with a regular expression.
 - [Global filters](globalFilters/globalFilter.md) — create a custom primary filter that is available to all users.
+- [Report runtime filter on "Ever"](reportRuntimeFilterEver/README.md) — extension that starts the `createdAt` runtime filter of Advanced Pack reports and Report dashlets on Ever instead of Current Year.
 - [Non-deletable entities and fields](entities_nondeletable.md) — mark custom entities or fields as non-custom so they cannot be deleted in the interface.
 
 ## Data retention exports

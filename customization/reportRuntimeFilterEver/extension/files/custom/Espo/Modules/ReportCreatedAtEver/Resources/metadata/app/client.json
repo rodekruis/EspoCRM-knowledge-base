@@ -1,0 +1,6 @@
+{
+    "scriptList": [
+        "__APPEND__",
+        "client/custom/modules/report-created-at-ever/src/report-created-at-ever.js"
+    ]
+}

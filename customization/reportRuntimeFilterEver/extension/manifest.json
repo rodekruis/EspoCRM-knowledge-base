@@ -1,0 +1,10 @@
+{
+    "name": "Report createdAt Ever",
+    "version": "1.0.0",
+    "acceptableVersions": [
+        ">=10.0.0"
+    ],
+    "releaseDate": "2026-12-04",
+    "author": "Red Cross",
+    "description": "Makes 'Ever' the starting value of the createdAt runtime filter in Advanced Pack reports and Report dashlets."
+}
