@@ -1,6 +1,6 @@
 # Start report date runtime filters on "All" instead of "Current Year"
 
-EspoCRM v10 with the Advanced Pack (built and tested against EspoCRM 10.0.11).
+EspoCRM v10 with the Advanced Pack. Version 1.0.1 was installed and verified on EspoCRM 10.0.11 with Advanced Pack 3.13.6.
 
 When a report has a **Date** or **DateTime** field as a runtime filter, the Advanced Pack starts that filter on **Current Year**. This hides older records, and users don't always notice. This guide explains why that happens and why there is no setting for it. It also provides a small extension that adds an **All** option to these filters and makes it the starting value. All means no filter at all: every record is shown, including records where the date is empty. It works for all users, on the report page and in Report dashlets. Users can still pick Ever, Current Year or any other period, and their choice is remembered as usual.
 
@@ -31,14 +31,14 @@ The Advanced Pack is closed source, so these findings come from its client code 
 2. **Label** for the new option: "All" ([en_US](extension/files/custom/Espo/Modules/ReportRuntimeFilterAll/Resources/i18n/en_US/Global.json)) and "Alles" ([nl_NL](extension/files/custom/Espo/Modules/ReportRuntimeFilterAll/Resources/i18n/nl_NL/Global.json)), under `options.dateSearchRanges` like the built-in periods.
 3. **Dashlet migration** ([DashletMigrator.php](extension/files/custom/Espo/Modules/ReportRuntimeFilterAll/Tools/DashletMigrator.php)).
    - Changes runtime filters from Current Year to All in Report dashlets saved in user preferences, dashboard templates, portals and the default dashboard in Settings.
-   - Runs once automatically on install ([AfterInstall.php](extension/scripts/AfterInstall.php)) and then sets the config parameter `reportRuntimeFilterAllMigrated`, so reinstalling or upgrading the extension doesn't undo choices users made later.
+   - Runs once automatically on install ([AfterInstall.php](extension/scripts/AfterInstall.php)) and then sets the config parameter `reportRuntimeFilterAllMigratedV2`. Version 1.0.1 uses a new marker so upgrading from 1.0.0 also updates dashlet filters still saved as Current Year; this one-time migration can reset a deliberate Current Year choice made since 1.0.0. After the migration, reinstalling or upgrading does not rerun it.
    - Can be run again by hand with the console command `php command.php report-runtime-filter-all`. Add `--dry-run` to only see what would change.
 
-All files are in a module (`custom/Espo/Modules/ReportRuntimeFilterAll` and `client/custom/modules/report-runtime-filter-all`), so they survive EspoCRM upgrades and can be removed cleanly by uninstalling the extension.
+All files are in a module (`custom/Espo/Modules/ReportRuntimeFilterAll` and `client/custom/modules/report-runtime-filter-all`), so they survive EspoCRM upgrades and can be removed cleanly by uninstalling the extension. The module order is set to 16, after Advanced Pack (order 15), so the Advanced Pack bundle is registered before the script patches its report view.
 
 ## Install
 
-1. Build the package: `python build.py`. This creates `report-runtime-filter-all-1.0.0.zip`.
+1. Build the package: `python build.py`. This creates `report-runtime-filter-all-1.0.1.zip`.
 2. In EspoCRM go to **Administration > Extensions** and upload the ZIP.
 3. Check the log for a line starting with `Report Runtime Filter All:`. It lists how many dashlet filters were changed.
 4. Ask users to reload the page.
@@ -57,4 +57,4 @@ All files are in a module (`custom/Espo/Modules/ReportRuntimeFilterAll` and `cli
 - **Converted choices:** the one-time conversion can't tell the built-in default from a deliberate choice, so a user who had picked Current Year themselves also gets All. They can pick Current Year again, and from then on it is kept.
 - **Advanced Pack upgrades:** the script depends on internal methods of the Advanced Pack. After each Advanced Pack upgrade, repeat test steps 2 and 3 and check the browser console for a warning.
 - **Open browser tabs:** a dashboard tab that was open during the install can save the old dashlet options back. If that happens, run `php command.php report-runtime-filter-all` again.
-- **Load time:** the script loads the Advanced Pack client code at startup instead of on first use. This only affects the first page load, after that the browser caches it.
+- **Load time:** module order ensures the Advanced Pack bundle is registered first. The script then loads that bundle to patch the report runtime-filter view; the browser caches it after the first page load.

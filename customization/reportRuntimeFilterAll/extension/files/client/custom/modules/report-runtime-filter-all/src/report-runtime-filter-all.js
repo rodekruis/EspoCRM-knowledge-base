@@ -15,7 +15,7 @@
 
     // Kept under the same 'espo-state-' prefix so it is cleared together with the remembered report filters.
     // Bump the version suffix to run the migration again in every browser.
-    const MIGRATION_FLAG_KEY = 'espo-state-custom-report-runtime-filter-all-v1';
+    const MIGRATION_FLAG_KEY = 'espo-state-custom-report-runtime-filter-all-v2';
 
     /**
      * One-time conversion of filters already remembered in this browser from Current Year to All.
@@ -98,7 +98,7 @@
         if (!proto || typeof proto.getFilterDefaultData !== 'function' || typeof proto.createFilter !== 'function') {
             console.warn('Report runtime filter "All" not applied: Advanced Pack runtime-filters view has changed.');
 
-            return;
+            return false;
         }
 
         const originalGetFilterDefaultData = proto.getFilterDefaultData;
@@ -126,15 +126,22 @@
 
             return result;
         };
+
+        return true;
     }
 
-    try {
-        migrateRememberedFilters(window.localStorage);
-    } catch (e) {
-        console.warn('Report runtime filter "All" migration failed.', e);
-    }
-
+    // Module order loads Advanced Pack's bundle registration before this request.
     Espo.loader.requirePromise('modules/advanced/views/report/runtime-filters')
-        .then(patch)
+        .then(View => {
+            if (!patch(View)) {
+                return;
+            }
+
+            try {
+                migrateRememberedFilters(window.localStorage);
+            } catch (e) {
+                console.warn('Report runtime filter "All" migration failed.', e);
+            }
+        })
         .catch(e => console.warn('Report runtime filter "All" not applied.', e));
 })();

@@ -9,8 +9,8 @@ use Espo\Modules\ReportRuntimeFilterAll\Tools\DashletMigrator;
 
 class AfterInstall
 {
-    // Set after the first install, so upgrades/reinstalls don't undo choices users made later.
-    private const DONE_PARAM = 'reportRuntimeFilterAllMigrated';
+    // Set after migration, so later reinstalls/upgrades do not reset users' choices.
+    private const DONE_PARAM = 'reportRuntimeFilterAllMigratedV2';
 
     public function run(Container $container): void
     {

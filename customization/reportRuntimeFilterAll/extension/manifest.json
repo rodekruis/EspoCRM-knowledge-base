@@ -1,6 +1,6 @@
 {
     "name": "Report Runtime Filter All",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "acceptableVersions": [
         ">=10.0.0"
     ],
