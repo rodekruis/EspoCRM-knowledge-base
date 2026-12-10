@@ -1,6 +1,6 @@
 <?php
 
-namespace Espo\Modules\ReportRuntimeFilterEver\Tools;
+namespace Espo\Modules\ReportRuntimeFilterAll\Tools;
 
 use Espo\Core\Utils\Config;
 use Espo\Core\Utils\Config\ConfigWriter;
@@ -14,8 +14,8 @@ use Espo\ORM\Name\Attribute;
 use stdClass;
 
 /**
- * Changes Date/DateTime runtime filters of Report dashlets from "Current Year" to "Ever" in every stored dashboard:
- * users' own dashboards, dashboard templates, portal dashboards and the default dashboard for new users.
+ * Changes runtime filters of Report dashlets from "Current Year" to "All" (null, no filter) in every stored
+ * dashboard: users' own dashboards, dashboard templates, portal dashboards and the default dashboard for new users.
  */
 class DashletMigrator
 {
@@ -135,9 +135,10 @@ class DashletMigrator
                 continue;
             }
 
-            foreach (get_object_vars($options->filtersData) as $filter) {
+            foreach (get_object_vars($options->filtersData) as $name => $filter) {
                 if ($filter instanceof stdClass && ($filter->type ?? null) === 'currentYear') {
-                    $filter->type = 'ever';
+                    // Null is skipped by the dashlet's SearchManager, so no condition is applied.
+                    $options->filtersData->$name = null;
                     $count++;
                 }
             }

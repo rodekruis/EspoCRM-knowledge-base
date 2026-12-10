@@ -19,5 +19,4 @@ jobs:
       - name: Check Bash syntax
         shell: bash
         run: |
-          bash -n "${GITHUB_WORKSPACE}/scripts/new-dcr-and-table.sh"
           bash -n "${GITHUB_WORKSPACE}/scripts/image-refresh/espocrm-image-refresh"

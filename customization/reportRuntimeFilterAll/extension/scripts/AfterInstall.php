@@ -5,12 +5,12 @@ use Espo\Core\InjectableFactory;
 use Espo\Core\Utils\Config;
 use Espo\Core\Utils\Config\ConfigWriter;
 use Espo\Core\Utils\Log;
-use Espo\Modules\ReportRuntimeFilterEver\Tools\DashletMigrator;
+use Espo\Modules\ReportRuntimeFilterAll\Tools\DashletMigrator;
 
 class AfterInstall
 {
     // Set after the first install, so upgrades/reinstalls don't undo choices users made later.
-    private const DONE_PARAM = 'reportRuntimeFilterEverMigrated';
+    private const DONE_PARAM = 'reportRuntimeFilterAllMigrated';
 
     public function run(Container $container): void
     {
@@ -26,6 +26,6 @@ class AfterInstall
         $configWriter->set(self::DONE_PARAM, true);
         $configWriter->save();
 
-        $container->getByClass(Log::class)->info('Report Runtime Filter Ever: ' . implode(' ', $lines));
+        $container->getByClass(Log::class)->info('Report Runtime Filter All: ' . implode(' ', $lines));
     }
 }
