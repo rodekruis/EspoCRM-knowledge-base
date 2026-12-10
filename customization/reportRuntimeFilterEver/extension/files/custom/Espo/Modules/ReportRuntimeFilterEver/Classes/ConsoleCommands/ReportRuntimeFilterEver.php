@@ -1,16 +1,16 @@
 <?php
 
-namespace Espo\Modules\ReportCreatedAtEver\Classes\ConsoleCommands;
+namespace Espo\Modules\ReportRuntimeFilterEver\Classes\ConsoleCommands;
 
 use Espo\Core\Console\Command;
 use Espo\Core\Console\Command\Params;
 use Espo\Core\Console\IO;
-use Espo\Modules\ReportCreatedAtEver\Tools\DashletMigrator;
+use Espo\Modules\ReportRuntimeFilterEver\Tools\DashletMigrator;
 
 /**
- * Usage: php command.php report-created-at-ever [--dry-run]
+ * Usage: php command.php report-runtime-filter-ever [--dry-run]
  */
-class ReportCreatedAtEver implements Command
+class ReportRuntimeFilterEver implements Command
 {
     public function __construct(private DashletMigrator $migrator) {}
 

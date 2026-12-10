@@ -1,6 +1,6 @@
 <?php
 
-namespace Espo\Modules\ReportCreatedAtEver\Tools;
+namespace Espo\Modules\ReportRuntimeFilterEver\Tools;
 
 use Espo\Core\Utils\Config;
 use Espo\Core\Utils\Config\ConfigWriter;
@@ -14,13 +14,11 @@ use Espo\ORM\Name\Attribute;
 use stdClass;
 
 /**
- * Changes the createdAt runtime filter of Report dashlets from "Current Year" to "Ever" in every stored dashboard:
+ * Changes Date/DateTime runtime filters of Report dashlets from "Current Year" to "Ever" in every stored dashboard:
  * users' own dashboards, dashboard templates, portal dashboards and the default dashboard for new users.
  */
 class DashletMigrator
 {
-    private const FIELD = 'createdAt';
-
     public function __construct(
         private EntityManager $entityManager,
         private Config $config,
@@ -53,7 +51,7 @@ class DashletMigrator
         $default = $this->migrate($this->config->get('dashletsOptions'), $count);
 
         if ($count) {
-            $lines[] = "Default dashboard (Settings): $count dashlet(s).";
+            $lines[] = "Default dashboard (Settings): $count filter(s).";
 
             if (!$dryRun) {
                 $this->configWriter->set('dashletsOptions', $default);
@@ -63,7 +61,7 @@ class DashletMigrator
             $total += $count;
         }
 
-        $lines[] = ($dryRun ? "Dry run, nothing saved. Would change: " : "Changed: ") . "$total dashlet(s).";
+        $lines[] = ($dryRun ? "Dry run, nothing saved. Would change: " : "Changed: ") . "$total filter(s).";
 
         return $lines;
     }
@@ -102,7 +100,7 @@ class DashletMigrator
             return 0;
         }
 
-        $lines[] = "$label: $count dashlet(s).";
+        $lines[] = "$label: $count filter(s).";
 
         if (!$dryRun) {
             $entity->set('dashletsOptions', $options);
@@ -133,11 +131,15 @@ class DashletMigrator
                 continue;
             }
 
-            $filter = $options->filtersData->{self::FIELD} ?? null;
+            if (!($options->filtersData ?? null) instanceof stdClass) {
+                continue;
+            }
 
-            if ($filter instanceof stdClass && ($filter->type ?? null) === 'currentYear') {
-                $filter->type = 'ever';
-                $count++;
+            foreach (get_object_vars($options->filtersData) as $filter) {
+                if ($filter instanceof stdClass && ($filter->type ?? null) === 'currentYear') {
+                    $filter->type = 'ever';
+                    $count++;
+                }
             }
         }
 

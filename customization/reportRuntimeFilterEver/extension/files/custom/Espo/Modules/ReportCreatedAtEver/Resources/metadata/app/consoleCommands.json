@@ -1,7 +1,0 @@
-{
-    "reportCreatedAtEver": {
-        "className": "Espo\\Modules\\ReportCreatedAtEver\\Classes\\ConsoleCommands\\ReportCreatedAtEver",
-        "listed": true,
-        "allowedFlags": ["dryRun"]
-    }
-}
