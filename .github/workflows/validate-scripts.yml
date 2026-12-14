@@ -21,3 +21,12 @@ jobs:
         run: |
           bash -n "${GITHUB_WORKSPACE}/scripts/new-dcr-and-table.sh"
           bash -n "${GITHUB_WORKSPACE}/scripts/image-refresh/espocrm-image-refresh"
+          bash -n "${GITHUB_WORKSPACE}/scripts/security/mfa-enforced-diag.sh"
+      - name: Install test dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bats php-cli
+      - name: Run Bats tests
+        shell: bash
+        run: bats --recursive "${GITHUB_WORKSPACE}/tests"
