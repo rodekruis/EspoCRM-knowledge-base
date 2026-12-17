@@ -177,6 +177,15 @@ If the application cannot be restored to a healthy state, **revert** using the *
 
 Restore files and DB from the **same point in time**, then re-verify Phase 3.
 
+## Bare-metal instances (no Docker)
+
+Some instances run EspoCRM directly on the VM (nginx + PHP-FPM, Azure Database for MySQL) instead of the espocrm-installer containers, e.g. the shared-cfm instances. The golden rules and phases still apply; the Docker commands (`command.sh`, `docker ...`) do not. The runbook and learnings of such an upgrade (9.3.4 → 10.1.7) are in espo-manage, `deploy/espo-shared/upgrade-10.1.7/` ([PR #13](https://github.com/rodekruis/espo-manage/pull/13)). What differs:
+
+- **Upgrade from the CLI, one hop at a time:** from the EspoCRM directory, `sudo -u www-data php command.php upgrade -y --file=<package.zip>`, then reload PHP-FPM. `https://s.espocrm.com/upgrade/next/?fromVersion=<version>` returns the next package and its `packageSha256`. The CLI installs any zip it is given, so check the sha256 yourself first.
+- **Rollback:** restore the Azure VM backup and the Azure MySQL backup taken before the window (Phase 4). A MySQL flexible server restore always creates a **new** server, so the database `host` in `data/config-internal.php` has to point to it (golden rule 10: only with the user's consent).
+- **Test the formulas against all records before a major upgrade:** run every before-save formula against every existing record without saving. A clean log proves nothing: 9.x logs `array\at` on a missing index at NOTICE, below the usual WARNING log level (see Phase 1 and golden rule 8).
+- **Keep backups and copies out of `/var/www/espocrm/`:** the Azure Monitor Agent collects `/var/www/espocrm/*/data/logs/espo-*.log`.
+
 ## When things go wrong — escalation strategies
 
 Apply in roughly this order:
@@ -192,5 +201,3 @@ Apply in roughly this order:
 ## After a successful upgrade
 
 Consider recording any new lesson (an unexpected extension requirement, a customization that needed editing, a version-specific step that was needed) in the [Administration wiki page](https://github.com/rodekruis/EspoCRM-knowledge-base/wiki/Administration#upgrade-espocrm-version) so the next upgrade benefits — keep version-specific mechanics on the wiki, not in this skill.
-
-Where practical, fold Phase 0's baseline capture and Phase 3's checks into a single `verify-espocrm.sh` run twice (`--baseline` before, `--compare` after) that exits non-zero on any failure — so data loss, a stale front-end, and newly-broken flows are caught by the script rather than reported by a user.
