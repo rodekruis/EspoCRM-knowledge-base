@@ -201,3 +201,5 @@ Apply in roughly this order:
 ## After a successful upgrade
 
 Consider recording any new lesson (an unexpected extension requirement, a customization that needed editing, a version-specific step that was needed) in the [Administration wiki page](https://github.com/rodekruis/EspoCRM-knowledge-base/wiki/Administration#upgrade-espocrm-version) so the next upgrade benefits — keep version-specific mechanics on the wiki, not in this skill.
+
+Where practical, fold Phase 0's baseline capture and Phase 3's checks into a single `verify-espocrm.sh` run twice (`--baseline` before, `--compare` after) that exits non-zero on any failure — so data loss, a stale front-end, and newly-broken flows are caught by the script rather than reported by a user.
