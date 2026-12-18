@@ -5,7 +5,7 @@ setup() {
   functions_file="$BATS_TEST_TMPDIR/patch-php-functions"
 
   awk '
-    /^(upstream|branch|ver_ge|fixed_for|judge|is_ver|ubuntu_fixed_version|pkg_covers_all_cves|host_modphp_status|host_any_vulnerable|restarted_add|host_restart_php_services|host_sury_repo_present|host_sury_source_conflict|host_sury_source_available|host_write_sury_source|host_install_sury_keyring|host_add_repo|do_host)\(\)/ {
+    /^(upstream|branch|ver_ge|fixed_for|judge|is_ver|ubuntu_fixed_version|pkg_covers_all_cves|host_modphp_status|host_any_vulnerable|restarted_add|host_restart_php_services|host_mitigate_dirs|host_mitigate|host_sury_repo_present|host_sury_source_conflict|host_sury_source_available|host_write_sury_source|host_install_sury_keyring|host_add_repo|site_settles|compose_set|compose_up|wait_service|patch_image_group|do_host)\(\)/ {
       printing=1
       print
       if ($0 ~ /}[[:space:]]*(#.*)?$/) printing=0
@@ -199,6 +199,194 @@ mock_sury_commands() {
   host_restart_php_services
   [ "$RESTARTED" = apache2 ]
   restart_succeeds=0
-  host_restart_php_services
+  host_restart_php_services || true
   [ "$failure" = 'HOST  FAILED to restart apache2' ]
+}
+
+@test "mitigation fails for missing directories and failed writes" {
+  log() { :; }
+  RUN_ID=test
+  INI_NAME=mitigation.ini
+  INI_LINE='session.upload_progress.enabled = Off'
+  run host_mitigate_dirs "$BATS_TEST_TMPDIR/missing"
+  [ "$status" -ne 0 ]
+  mkdir "$BATS_TEST_TMPDIR/ok" "$BATS_TEST_TMPDIR/fail"
+  mkdir "$BATS_TEST_TMPDIR/fail/mitigation.ini"
+  run host_mitigate_dirs "$BATS_TEST_TMPDIR/ok" "$BATS_TEST_TMPDIR/fail"
+  [ "$status" -ne 0 ]
+  grep -Fx "$INI_LINE" "$BATS_TEST_TMPDIR/ok/mitigation.ini"
+}
+
+@test "mitigation failure is reported rather than claimed as applied" {
+  [ "${BASH_VERSINFO[0]}" -ge 4 ] || skip "requires Bash 4+"
+  host_php_bins() { echo /usr/bin/php8.5; }
+  host_modphp_pkgs() { :; }
+  host_bin_status() { echo '8.5.13 vulnerable php8.5-cli'; }
+  host_pkg_versions() { :; }
+  host_mitigate() { return 1; }
+  log() { :; }
+  add() { summary+="$*"$'\n'; }
+  flag() { add "$@"; }
+  MODE=mitigate
+  RESTARTED=''
+  summary=''
+  do_host
+  [[ "$summary" == *'php2shell stop-gap FAILED'* ]]
+  [[ "$summary" != *'stop-gap written'* ]]
+}
+
+@test "Remi FPM services are restarted" {
+  log() { :; }
+  flag() { :; }
+  host_php_pkgs() { :; }
+  systemctl() {
+    case "$1" in
+      list-units) echo 'php82-php-fpm.service loaded active running PHP' ;;
+      restart) echo "$2" >> "$BATS_TEST_TMPDIR/restarts" ;;
+    esac
+  }
+  RESTARTED=''
+  host_restart_php_services
+  grep -Fx php82-php-fpm.service "$BATS_TEST_TMPDIR/restarts"
+}
+
+@test "site status must match the baseline" {
+  log() { :; }
+  site_code() { echo 404; }
+  SITE_TRIES=1
+  SITE_SLEEP=0
+  run site_settles project / 200
+  [ "$status" -ne 0 ]
+  run site_settles project / 404
+  [ "$status" -eq 0 ]
+}
+
+@test "compose failure is not retried without pull protection" {
+  docker() { printf '%s\n' "$*" >> "$BATS_TEST_TMPDIR/compose"; return 1; }
+  CARGS=(-p project)
+  CSVC=web
+  run compose_up
+  [ "$status" -ne 0 ]
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/compose" | tr -d ' ')" = 1 ]
+  grep -F -- '--pull never' "$BATS_TEST_TMPDIR/compose"
+}
+
+@test "service verification rejects a different image with the same PHP version" {
+  log() { :; }
+  sleep() { :; }
+  ctr_php_version() { echo 8.5.14; }
+  docker() {
+    case "$1 $2" in
+      'ps -q') echo container ;;
+      'inspect container')
+        case "$4" in
+          '{{.Image}}') echo sha256:other ;;
+          *) echo running/false/none ;;
+        esac ;;
+    esac
+  }
+  WAIT_TRIES=1
+  WAIT_SLEEP=0
+  run wait_service project web 8.5.14 sha256:original
+  [ "$status" -ne 0 ]
+  run wait_service project web 8.5.14 sha256:other
+  [ "$status" -eq 0 ]
+}
+
+@test "digest-pinned containers are reported for manual updates" {
+  flag() { echo "$*" >> "$BATS_TEST_TMPDIR/flags"; }
+  run patch_image_group 'example@sha256:abc' old container
+  [ "$status" -ne 0 ]
+  grep -F 'MANUAL: digest-pinned' "$BATS_TEST_TMPDIR/flags"
+}
+
+mock_container_patch() {
+  log() { :; }
+  flag() { echo "$*" >> "$BATS_TEST_TMPDIR/flags"; }
+  add() { echo "$*" >> "$BATS_TEST_TMPDIR/summary"; }
+  free_kb_ok() { :; }
+  backup_name() { echo backup; }
+  docker() {
+    case "$1 $2" in
+      'image inspect') echo new ;;
+      'pull -q'|'tag old'|'tag new') return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+  img_php_version() { case "$1" in old) echo 8.5.13 ;; *) echo 8.5.14 ;; esac; }
+  app_versions() { echo ESPOCRM_VERSION=10.1.6; }
+  cx() { return 1; }
+  compose_info() {
+    [ ! -e "$BATS_TEST_TMPDIR/recreated" ] || return 1
+    CPROJ=project; CSVC=web; CWD=/project; CCONFIG=/project/compose.yml
+    compose_set
+  }
+  compose_up() {
+    echo "$CPROJ $CSVC $CWD $CCONFIG" >> "$BATS_TEST_TMPDIR/compose"
+    if [ ! -e "$BATS_TEST_TMPDIR/recreated" ]; then
+      touch "$BATS_TEST_TMPDIR/recreated"
+      return 1
+    fi
+    [ "${ROLLBACK_FAIL:-0}" = 0 ]
+  }
+  wait_service() { :; }
+  web_reload() { :; }
+  site_code() { echo 200; }
+  site_settles() { SITE_AFTER="$3"; return 0; }
+  SITE_PROBE_PATH=''
+  SITE_AFTER=''
+  RUN_ID=test
+  REBUILD=0
+}
+
+@test "failed recreation uses saved Compose context and verifies rollback" {
+  mock_container_patch
+  run patch_image_group example:tag old container
+  [ "$status" -ne 0 ]
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/compose" | tr -d ' ')" = 2 ]
+  grep -Fx 'project web /project /project/compose.yml' "$BATS_TEST_TMPDIR/compose"
+  grep -F 'original services restored and verified' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "failed rollback is not reported as restored" {
+  mock_container_patch
+  ROLLBACK_FAIL=1
+  run patch_image_group example:tag old container
+  [ "$status" -ne 0 ]
+  grep -F 'rollback NOT VERIFIED' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "EspoCRM API failure prevents recreation" {
+  mock_container_patch
+  site_code() { [ "${2:-/}" = /api/v1/I18n ] && echo 500 || echo 200; }
+  run patch_image_group example:tag old container
+  [ "$status" -ne 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/compose" ]
+  grep -F 'EspoCRM API baseline failed' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "EspoCRM API regression triggers verified rollback" {
+  mock_container_patch
+  compose_up() { echo "$CSVC" >> "$BATS_TEST_TMPDIR/compose"; }
+  site_settles() {
+    if [ "$2" = /api/v1/I18n ] && [ ! -e "$BATS_TEST_TMPDIR/api-failed" ]; then
+      touch "$BATS_TEST_TMPDIR/api-failed"
+      return 1
+    fi
+    SITE_AFTER="$3"
+  }
+  run patch_image_group example:tag old container
+  [ "$status" -ne 0 ]
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/compose" | tr -d ' ')" = 2 ]
+  grep -F 'original services restored and verified' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "preflight failure does not retag or recreate any container" {
+  mock_container_patch
+  docker() { echo "$*" >> "$BATS_TEST_TMPDIR/docker"; return 0; }
+  site_code() { echo 500; }
+  run patch_image_group example:tag old container
+  [ "$status" -ne 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/docker" ]
+  [ ! -e "$BATS_TEST_TMPDIR/compose" ]
 }

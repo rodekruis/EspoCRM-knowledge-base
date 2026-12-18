@@ -10,6 +10,7 @@ REBUILD="${REBUILD:-1}"                 # apply: build a local patched image whe
 SKIP_CONTAINERS="${SKIP_CONTAINERS:-}"  # e.g. "espocrm-websocket,other"
 SKIP_HOST="${SKIP_HOST:-0}"             # 1 = containers only
 HOST_REPO="${HOST_REPO:-auto}"          # auto (default: Surý only if configured repos have no fix) | never | always
+SITE_PROBE_PATH="${SITE_PROBE_PATH:-}"  # optional PHP-backed absolute URL path for non-EspoCRM applications
 # ============================================================================================================
 # php2shell-patch: find and patch PHP for CVE-2026-151113 (Apache mod_php use-after-free)
 # and CVE-2026-129289 (PHP-FPM request smuggling).
@@ -46,6 +47,8 @@ HOST_REPO="${HOST_REPO:-auto}"          # auto (default: Surý only if configure
 #                   libapache2-mod-php) are put on apt-mark hold: the repo stays in the apt sources, and
 #                   without the hold a later routine `apt upgrade` could pull its newest PHP branch and
 #                   switch /usr/bin/php. The summary says when this happened.
+#   SITE_PROBE_PATH optional PHP-backed URL path for other applications, e.g. /health.php.
+#                   Its HTTP status must match before and after recreation and rollback.
 #
 # PHP NEVER CHANGES BRANCH: 8.2 stays 8.2, 8.3 stays 8.3 (apps such as EspoCRM 8 don't run on newer
 #   branches). Only the latest patch release of the branch already in use is installed.
@@ -61,9 +64,10 @@ HOST_REPO="${HOST_REPO:-auto}"          # auto (default: Surý only if configure
 #     espocrm/espocrm:fpm is never allowed to upgrade EspoCRM behind your back; 2) otherwise rebuild
 #     locally (REBUILD=1). The patched image is tagged with the SAME name, the original is kept as
 #     php2shell-backup/<name>, and compose services are recreated with --no-deps --pull never.
-#     Each recreated service is checked (running, healthy, PHP version, site still answering as
-#     before); on failure it is rolled back to the original image.
-#   Containers not managed by docker compose are reported for manual recreation. PHP versions are
+#     Each recreated service is checked (running, healthy, PHP version and baseline HTTP status).
+#     EspoCRM API endpoints and SITE_PROBE_PATH, when set, are also checked before and after.
+#     An unavailable baseline prevents recreation. Failed recreation triggers a verified rollback.
+#   Digest-pinned and non-Compose containers require manual updates. PHP versions are
 #     checked via the CLI; separately verify custom images with a different mod_php build.
 #
 # OUTPUT: full log on stdout and /var/log/php2shell-patch.log; a compact SUMMARY block at the end
@@ -97,6 +101,7 @@ if [ -n "$FIXED_VERSIONS" ] && ! [[ "$FIXED_VERSIONS" =~ ^[0-9]+\.[0-9]+\.[0-9]+
   log "FIXED_VERSIONS must look like '$MIN_FIXED_VERSIONS' (got '$FIXED_VERSIONS')"; exit 2
 fi
 case "$HOST_REPO" in auto|always|never) ;; *) log "HOST_REPO must be auto, always or never (got '$HOST_REPO')"; exit 2 ;; esac
+case "$SITE_PROBE_PATH" in ""|/*) ;; *) log "SITE_PROBE_PATH must begin with /"; exit 2 ;; esac
 [ "$(id -u)" = 0 ] || { log "must run as root"; exit 2; }
 
 # ---------- version helpers ----------
@@ -262,19 +267,20 @@ host_bin_status() {   # host_bin_status <bin> -> "<version> <status> <how>"
 RESTARTED=""
 restarted_add() { [[ " $RESTARTED " == *" $1 "* ]] || RESTARTED+="${RESTARTED:+ }$1"; }
 host_restart_php_services() {
-  local u
+  local u failed=0
   for u in $(systemctl list-units --type=service --state=active --no-legend --plain 2>/dev/null \
-             | awk '{print $1}' | grep -E '^(php[0-9.]*-fpm|php-fpm|plesk-php[0-9]*-fpm|ea-php[0-9]*-php-fpm)\.service$'); do
+             | awk '{print $1}' | grep -E '^(php[0-9.]*-fpm|php[0-9]+-php-fpm|plesk-php[0-9]*-fpm|ea-php[0-9]*-php-fpm)\.service$'); do
     log "host: restarting $u"
-    if systemctl restart "$u"; then restarted_add "${u%.service}"; else flag "HOST  FAILED to restart $u"; fi
+    if systemctl restart "$u"; then restarted_add "${u%.service}"; else flag "HOST  FAILED to restart $u"; failed=1; fi
   done
   if host_php_pkgs | grep -qE '^(libapache2-mod-php|php$|mod_php)'; then
     for u in apache2 httpd; do
       systemctl is-active --quiet "$u" 2>/dev/null || continue
       log "host: restarting $u (mod_php)"
-      if systemctl restart "$u"; then restarted_add "$u"; else flag "HOST  FAILED to restart $u"; fi
+      if systemctl restart "$u"; then restarted_add "$u"; else flag "HOST  FAILED to restart $u"; failed=1; fi
     done
   fi
+  return "$failed"
 }
 
 host_upgrade() {
@@ -394,15 +400,28 @@ host_report_pkg_changes() {   # host_report_pkg_changes <before snapshot of host
   else add "HOST  upgraded $n packages${REPO_ADDED:+ via $REPO_ADDED} ($pairs): $names"; fi
 }
 
-host_mitigate() {
-  local d n=0
-  for d in /etc/php/*/*/conf.d /etc/php.d /opt/plesk/php/*/etc/php.d /usr/local/etc/php/conf.d \
-           /opt/remi/*/root/etc/php.d /opt/cpanel/ea-php*/root/etc/php.d; do
+host_mitigate_dirs() {
+  local d n=0 failed=0
+  for d in "$@"; do
     [ -d "$d" ] || continue
-    printf '; php2shell stop-gap %s - remove after patching\n%s\n' "$RUN_ID" "$INI_LINE" > "$d/$INI_NAME" && n=$((n + 1))
+    if printf '; php2shell stop-gap %s - remove after patching\n%s\n' "$RUN_ID" "$INI_LINE" > "$d/$INI_NAME"; then
+      n=$((n + 1))
+    else
+      log "host: could not write $d/$INI_NAME"
+      failed=1
+    fi
   done
   log "host: wrote $INI_NAME into $n conf.d directories"
-  host_restart_php_services
+  [ "$n" -gt 0 ] || { log "host: no matching PHP conf.d directories"; failed=1; }
+  return "$failed"
+}
+
+host_mitigate() {
+  local failed=0
+  host_mitigate_dirs /etc/php/*/*/conf.d /etc/php.d /opt/plesk/php/*/etc/php.d /usr/local/etc/php/conf.d \
+    /opt/remi/*/root/etc/php.d /opt/cpanel/ea-php*/root/etc/php.d || failed=1
+  host_restart_php_services || failed=1
+  return "$failed"
 }
 
 do_host() {
@@ -445,7 +464,10 @@ do_host() {
     [ -n "$REPO_ADDED" ] && add "HOST  NOTE $REPO_ADDED is now in this VM's apt sources${HELD:+; held: $HELD}"
     [ -n "$HELD" ] && [ -z "$REPO_ADDED" ] && add "HOST  NOTE generic PHP packages held: $HELD"
   fi
-  if [ "$MODE" = mitigate ]; then host_mitigate; fi
+  if [ "$MODE" = mitigate ]; then
+    if host_mitigate; then add "HOST  php2shell stop-gap written; verify effective PHP settings"
+    else flag "HOST  php2shell stop-gap FAILED - see log"; fi
+  fi
 
   local still=0
   for b in $bins; do
@@ -471,9 +493,9 @@ do_host() {
     esac
   done
   if [ "$MODE" = apply ] && [ "$still" = 1 ] && [ "$MITIGATE" = 1 ]; then
-    host_mitigate; add "HOST  php2shell-only stop-gap applied: $INI_LINE"
+    if host_mitigate; then add "HOST  php2shell stop-gap written; verify effective PHP settings"
+    else flag "HOST  php2shell stop-gap FAILED - see log"; fi
   fi
-  [ "$MODE" = mitigate ] && add "HOST  php2shell-only stop-gap applied: $INI_LINE"
   [ -n "$RESTARTED" ] && add "HOST  restarted: $RESTARTED"
   return 0
 }
@@ -521,17 +543,17 @@ ctr_mitigate() {
   log "$c: WARNING upload_progress still reads '$val'"; return 1
 }
 
-site_code() {   # HTTP status of the site published by this compose project ('' if none)
-  local proj="$1" ngx host port
+site_code() {   # HTTP status of the given path on the published site ('' if none)
+  local proj="$1" path="${2:-/}" ngx host port
   [ -z "$proj" ] && return 0
   for port in 443 80; do
     ngx="$(docker ps -q --filter "label=com.docker.compose.project=$proj" --filter "publish=$port" | head -n1)"
     [ -z "$ngx" ] && continue
     host="$(docker inspect "$ngx" -f '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^NGINX_HOST=//p' | head -n1)"
     if [ "$port" = 443 ]; then
-      curl -sk -o /dev/null -w '%{http_code}' --max-time 20 ${host:+--resolve "$host:443:127.0.0.1"} "https://${host:-127.0.0.1}/" || true
+      curl -sk -o /dev/null -w '%{http_code}' --max-time 20 ${host:+--resolve "$host:443:127.0.0.1"} "https://${host:-127.0.0.1}$path" || true
     else
-      curl -s -o /dev/null -w '%{http_code}' --max-time 20 ${host:+-H "Host: $host"} "http://127.0.0.1/" || true
+      curl -s -o /dev/null -w '%{http_code}' --max-time 20 ${host:+-H "Host: $host"} "http://127.0.0.1$path" || true
     fi
     return 0
   done
@@ -556,14 +578,14 @@ web_reload() {   # graceful reload so nginx re-resolves the recreated PHP contai
   return 0
 }
 SITE_AFTER=""
-site_settles() {   # site_settles <project> <code before> -> 0 when the site answers like before (retries ~90 s)
-  local proj="$1" before="$2" i code=""
+site_settles() {   # site_settles <project> <path> <code before>
+  local proj="$1" path="$2" before="$3" i code=""
   SITE_AFTER=""
   [[ "$before" =~ ^[1-4] ]] || return 0          # site wasn't answering before: nothing to compare
   for i in $(seq 1 "${SITE_TRIES:-18}"); do
-    code="$(site_code "$proj")"
-    if [[ "$code" =~ ^[1-4] ]]; then SITE_AFTER="$code"; return 0; fi
-    log "$proj: site answered ${code:-nothing} (try $i/${SITE_TRIES:-18}), waiting"
+    code="$(site_code "$proj" "$path")"
+    if [ "$code" = "$before" ]; then SITE_AFTER="$code"; return 0; fi
+    log "$proj: $path answered ${code:-nothing}, expected $before (try $i/${SITE_TRIES:-18}), waiting"
     [ "$i" = 6 ] && web_reload "$proj"           # still failing after ~30 s: reload the front end once more
     sleep "${SITE_SLEEP:-5}"
   done
@@ -572,23 +594,27 @@ site_settles() {   # site_settles <project> <code before> -> 0 when the site ans
 
 backup_name() { echo "php2shell-backup/$(echo "${1%%@*}" | tr 'A-Z' 'a-z' | tr '/:' '__' | tr -cd 'a-z0-9_.-')"; }
 
-CARGS=(); CPROJ=""; CSVC=""
-compose_info() {   # compose_info <container> -> sets CARGS/CPROJ/CSVC (read BEFORE recreating), 1 if not compose
-  local c="$1" wd cfg f files=()
-  CPROJ="$(label "$c" com.docker.compose.project)"; CSVC="$(label "$c" com.docker.compose.service)"
-  wd="$(label "$c" com.docker.compose.project.working_dir)"; cfg="$(label "$c" com.docker.compose.project.config_files)"
-  { [ -z "$CPROJ" ] || [ -z "$CSVC" ]; } && return 1
-  CARGS=(-p "$CPROJ"); [ -n "$wd" ] && CARGS+=(--project-directory "$wd")
-  IFS=',' read -ra files <<< "$cfg"; for f in "${files[@]}"; do [ -n "$f" ] && CARGS+=(-f "$f"); done
+CARGS=(); CPROJ=""; CSVC=""; CWD=""; CCONFIG=""
+compose_set() {   # restore a saved Compose context without reading a container
+  local f files=()
+  CARGS=(-p "$CPROJ"); [ -n "$CWD" ] && CARGS+=(--project-directory "$CWD")
+  IFS=',' read -ra files <<< "$CCONFIG"
+  for f in "${files[@]}"; do [ -n "$f" ] && CARGS+=(-f "$f"); done
   return 0
 }
+compose_info() {   # compose_info <container> -> sets CARGS/CPROJ/CSVC (read BEFORE recreating), 1 if not compose
+  local c="$1"
+  CPROJ="$(label "$c" com.docker.compose.project)"; CSVC="$(label "$c" com.docker.compose.service)"
+  CWD="$(label "$c" com.docker.compose.project.working_dir)"; CCONFIG="$(label "$c" com.docker.compose.project.config_files)"
+  { [ -z "$CPROJ" ] || [ -z "$CSVC" ]; } && return 1
+  compose_set
+}
 compose_up() {   # recreate CSVC from the locally tagged image, never pulling or building
-  docker compose "${CARGS[@]}" up -d --no-deps --no-build --force-recreate --pull never "$CSVC" >&2 \
-    || docker compose "${CARGS[@]}" up -d --no-deps --no-build --force-recreate "$CSVC" >&2
+  docker compose "${CARGS[@]}" up -d --no-deps --no-build --force-recreate --pull never "$CSVC" >&2
 }
 
-wait_service() {   # wait_service <project> <service> <expected php version> -> 0 ok
-  local proj="$1" svc="$2" want="$3" i id st="" v=""
+wait_service() {   # wait_service <project> <service> <expected php version> <expected image ID>
+  local proj="$1" svc="$2" want="$3" image="$4" i id st="" v="" actual=""
   for i in $(seq 1 "${WAIT_TRIES:-36}"); do
     sleep "${WAIT_SLEEP:-5}"
     id="$(docker ps -q --filter "label=com.docker.compose.project=$proj" --filter "label=com.docker.compose.service=$svc" | head -n1)"
@@ -597,10 +623,11 @@ wait_service() {   # wait_service <project> <service> <expected php version> -> 
     case "$st" in
       running/false/healthy|running/false/none)
         v="$(ctr_php_version "$id")"
-        [ "$(upstream "$v")" = "$(upstream "$want")" ] && return 0 ;;
+        actual="$(docker inspect "$id" -f '{{.Image}}' 2>/dev/null)"
+        [ "$actual" = "$image" ] && [ "$(upstream "$v")" = "$(upstream "$want")" ] && return 0 ;;
     esac
   done
-  log "$proj/$svc: not healthy on PHP $want after $(( ${WAIT_TRIES:-36} * ${WAIT_SLEEP:-5} ))s (state '$st', php '${v:-?}')"
+  log "$proj/$svc: not healthy on image $image and PHP $want after $(( ${WAIT_TRIES:-36} * ${WAIT_SLEEP:-5} ))s (state '$st', image '${actual:-?}', php '${v:-?}')"
   return 1
 }
 
@@ -658,6 +685,44 @@ build_patched() {   # build_patched <image ref> <old image id> <backup tag of ol
 patch_image_group() {   # patch_image_group <ref> <old id> <containers...>
   local ref="$1" old="$2"; shift 2
   local ctrs=("$@") pre="" new="" nv why="" c bk
+  local want oldv before after settings i18n probe is_espo=0 failed i j rollback_failed
+  local projects=() services=() workdirs=() configs=() baselines=() settings_codes=() i18n_codes=() probe_codes=()
+  if [[ "$ref" == *@sha256:* ]]; then
+    for c in "${ctrs[@]}"; do
+      flag "CTR   $c ($ref) MANUAL: digest-pinned image requires a Compose image-reference update"
+    done
+    return 1
+  fi
+  app_versions "$old" | grep -q '^ESPOCRM_VERSION=' && is_espo=1
+  for c in "${ctrs[@]}"; do
+    if ! compose_info "$c"; then
+      flag "CTR   $c ($ref) MANUAL: not a compose container - update it with your usual docker run"
+      return 1
+    fi
+    if cx "$c" sh -c "grep -qE \"'maintenanceMode' => true\" data/config.php 2>/dev/null"; then
+      flag "CTR   $c SKIPPED: EspoCRM maintenance mode is on (upgrade in progress?)"; return 1
+    fi
+    before="$(site_code "$CPROJ")"
+    settings=""; i18n=""; probe=""
+    if [ "$is_espo" = 1 ]; then
+      settings="$(site_code "$CPROJ" /api/v1/Settings)"
+      i18n="$(site_code "$CPROJ" /api/v1/I18n)"
+      if [ "$settings" != 200 ] || [ "$i18n" != 200 ]; then
+        flag "CTR   $c SKIPPED: EspoCRM API baseline failed (Settings ${settings:-none}, I18n ${i18n:-none})"; return 1
+      fi
+    fi
+    if [ -n "$SITE_PROBE_PATH" ]; then
+      probe="$(site_code "$CPROJ" "$SITE_PROBE_PATH")"
+      if ! [[ "$probe" =~ ^[1-4][0-9][0-9]$ ]]; then
+        flag "CTR   $c SKIPPED: $SITE_PROBE_PATH baseline failed (${probe:-none})"; return 1
+      fi
+    fi
+    if ! [[ "$before" =~ ^[1-4][0-9][0-9]$ ]]; then
+      flag "CTR   $c SKIPPED: site baseline unavailable (${before:-none})"; return 1
+    fi
+    projects+=("$CPROJ"); services+=("$CSVC"); workdirs+=("$CWD"); configs+=("$CCONFIG")
+    baselines+=("$before"); settings_codes+=("$settings"); i18n_codes+=("$i18n"); probe_codes+=("$probe")
+  done
   if ! free_kb_ok; then flag "CTR   $ref: less than 3 GB free for Docker - not pulling/building"; return 1; fi
   bk="$(backup_name "$ref"):orig-$RUN_ID"
   docker tag "$old" "$bk" || { flag "CTR   $ref: could not tag a backup of the original image"; return 1; }
@@ -709,43 +774,58 @@ patch_image_group() {   # patch_image_group <ref> <old id> <containers...>
     done
     return 1
   fi
-  docker tag "$new" "$ref"
+  docker tag "$new" "$ref" || { flag "CTR   $ref: could not tag patched image"; return 1; }
 
   # 3) recreate each container on the patched image, verify, roll back on failure
-  local want rc=0 before after done_list=() d
   want="$(img_php_version "$new")"
-  for c in "${ctrs[@]}"; do
-    if ! compose_info "$c"; then
-      flag "CTR   $c ($ref) MANUAL: not a compose container - patched image is tagged $ref locally; recreate it with your usual docker run"
-      rc=1; continue
-    fi
-    if cx "$c" sh -c "grep -qE \"'maintenanceMode' => true\" data/config.php 2>/dev/null"; then
-      flag "CTR   $c SKIPPED: EspoCRM maintenance mode is on (upgrade in progress?)"; rc=1; continue
-    fi
-    before="$(site_code "$CPROJ")"
+  oldv="$(img_php_version "$old")"
+  for ((i=0; i<${#ctrs[@]}; i++)); do
+    c="${ctrs[$i]}"; CPROJ="${projects[$i]}"; CSVC="${services[$i]}"; CWD="${workdirs[$i]}"; CCONFIG="${configs[$i]}"
+    before="${baselines[$i]}"; settings="${settings_codes[$i]}"; i18n="${i18n_codes[$i]}"; probe="${probe_codes[$i]}"
+    compose_set
     log "$c: recreating $CPROJ/$CSVC on PHP $want (site answered ${before:-n/a} before)"
-    if compose_up && wait_service "$CPROJ" "$CSVC" "$want"; then
+    if compose_up && wait_service "$CPROJ" "$CSVC" "$want" "$new"; then
       web_reload "$CPROJ"
-      if ! site_settles "$CPROJ" "$before"; then
-        after="$SITE_AFTER"
-        log "$c: site answered $before before and still ${after:-nothing} after ~$(( ${SITE_TRIES:-18} * ${SITE_SLEEP:-5} ))s - rolling back"
-      else
-        after="$SITE_AFTER"
+      failed=0
+      site_settles "$CPROJ" / "$before" || failed=1
+      after="$SITE_AFTER"
+      [ -z "$settings" ] || site_settles "$CPROJ" /api/v1/Settings "$settings" || failed=1
+      [ -z "$i18n" ] || site_settles "$CPROJ" /api/v1/I18n "$i18n" || failed=1
+      [ -z "$probe" ] || site_settles "$CPROJ" "$SITE_PROBE_PATH" "$probe" || failed=1
+      if [ "$failed" = 0 ]; then
         log "$c: OK on PHP $(upstream "$want") (site ${before:-n/a} -> ${after:-n/a})"
-        done_list+=("$c")
         continue
       fi
     fi
     # one service failed: put the WHOLE group back on the original image (no mixed versions)
-    log "$c: FAILED - rolling back ${done_list[*]} $c to the original image"
-    docker tag "$old" "$ref"
-    for d in "${done_list[@]}" "$c"; do compose_info "$d" && { compose_up || true; }; done
-    web_reload "$CPROJ"
-    flag "CTR   ${ctrs[*]} ($ref) FAILED on $c and rolled back to the original image - manual action needed"
+    log "$c: FAILED - rolling back recreated services to the original image"
+    if ! docker tag "$old" "$ref"; then
+      flag "CTR   ${ctrs[*]} ($ref) FAILED on $c; rollback image tag failed - manual recovery required"
+      return 1
+    fi
+    rollback_failed=0
+    for ((j=0; j<=i; j++)); do
+      CPROJ="${projects[$j]}"; CSVC="${services[$j]}"; CWD="${workdirs[$j]}"; CCONFIG="${configs[$j]}"
+      compose_set
+      if ! compose_up || ! wait_service "$CPROJ" "$CSVC" "$oldv" "$old"; then
+        log "${ctrs[$j]}: rollback recreation or version verification failed"
+        rollback_failed=1; continue
+      fi
+      web_reload "$CPROJ"
+      site_settles "$CPROJ" / "${baselines[$j]}" || rollback_failed=1
+      [ -z "${settings_codes[$j]}" ] || site_settles "$CPROJ" /api/v1/Settings "${settings_codes[$j]}" || rollback_failed=1
+      [ -z "${i18n_codes[$j]}" ] || site_settles "$CPROJ" /api/v1/I18n "${i18n_codes[$j]}" || rollback_failed=1
+      [ -z "${probe_codes[$j]}" ] || site_settles "$CPROJ" "$SITE_PROBE_PATH" "${probe_codes[$j]}" || rollback_failed=1
+    done
+    if [ "$rollback_failed" = 1 ]; then
+      flag "CTR   ${ctrs[*]} ($ref) FAILED on $c; rollback NOT VERIFIED - manual recovery required"
+    else
+      flag "CTR   ${ctrs[*]} ($ref) FAILED on $c; original services restored and verified"
+    fi
     return 1
   done
-  for d in "${done_list[@]}"; do add "CTR   $d ($ref) $(upstream "$want") PATCHED"; done
-  return $rc
+  for c in "${ctrs[@]}"; do add "CTR   $c ($ref) $(upstream "$want") PATCHED"; done
+  return 0
 }
 
 do_containers() {

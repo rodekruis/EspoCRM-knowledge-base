@@ -31,7 +31,12 @@ not added or removed. Existing Surý sources are not overwritten; an inactive ex
 requires manual review. Adding the repository installs its keyring and holds generic PHP
 metapackages to reduce the risk of a later branch upgrade. Plan for service interruption and test first.
 `MODE=mitigate` only disables PHP session upload progress as a temporary php2shell stop-gap; it
-does not fix the other CVEs. See the settings at the top of the script for additional options.
+does not fix the other CVEs. Verify the effective setting for each web-serving PHP configuration.
+For containers, an HTTP baseline is required before recreation; EspoCRM images additionally
+require working Settings and I18n API endpoints. For other applications, set `SITE_PROBE_PATH`
+to a PHP-backed URL path to check it before and after recreation. Digest-pinned images and
+non-Compose containers require manual updates. See the settings at the top of the script for
+additional options.
 The full log is `/var/log/php2shell-patch.log`; check the final summary for actions or an
 inconclusive verdict. Container version checks use the PHP CLI, so custom images with a different
 web-serving PHP build need separate verification.
