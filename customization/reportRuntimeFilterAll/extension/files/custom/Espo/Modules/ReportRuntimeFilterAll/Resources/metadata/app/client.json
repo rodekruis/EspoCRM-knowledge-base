@@ -1,0 +1,6 @@
+{
+    "scriptList": [
+        "__APPEND__",
+        "client/custom/modules/report-runtime-filter-all/src/report-runtime-filter-all.js"
+    ]
+}
