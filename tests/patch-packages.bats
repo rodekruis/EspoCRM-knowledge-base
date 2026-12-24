@@ -1,0 +1,416 @@
+#!/usr/bin/env bats
+
+setup() {
+  source "$BATS_TEST_DIRNAME/../scripts/security/patch-brotli.sh"
+  log() { :; }
+  flag() { echo "$*" >> "$BATS_TEST_TMPDIR/flags"; }
+  add() { echo "$*" >> "$BATS_TEST_TMPDIR/summary"; }
+}
+
+@test "each patcher can be sourced after copying only that script" {
+  for component in brotli nginx openssl; do
+    case "$component" in
+      brotli) version='1.0.9-2+deb12u1' ;;
+      nginx) version='1.22.1-9+deb12u11' ;;
+      openssl) version='3.0.18-1~deb12u2' ;;
+    esac
+    script="$BATS_TEST_TMPDIR/patch-$component.sh"
+    cp "$BATS_TEST_DIRNAME/../scripts/security/patch-$component.sh" "$script"
+    run bash -eu -c 'source "$1"; declare -F patch_main >/dev/null; [ "$(package_status debian bookworm "$2")" = patched ]' _ "$script" "$version"
+    [ "$status" -eq 0 ]
+  done
+}
+
+@test "settings can be edited before the functions and overridden by the environment" {
+  for component in brotli nginx openssl; do
+    script="$BATS_TEST_TMPDIR/settings-$component.sh"
+    awk '
+      /^[a-zA-Z_][a-zA-Z0-9_]*\(\)/ { functions_started=1 }
+      /^(MODE|SKIP_HOST|SKIP_CONTAINERS|SITE_URL|COMPOSE_PROJECT|CHECK_ESPO_API|WAIT_TRIES|WAIT_SLEEP|LOG_FILE)=/ {
+        if (functions_started) exit 1
+        count++
+      }
+      /^MODE=/ { sub(/:-apply/, ":-report"); edited++ }
+      { print }
+      END { if (count != 9 || edited != 1) exit 1 }
+    ' "$BATS_TEST_DIRNAME/../scripts/security/patch-$component.sh" > "$script"
+    run env -u MODE -u SKIP_HOST -u SKIP_CONTAINERS -u SITE_URL -u COMPOSE_PROJECT \
+      -u CHECK_ESPO_API -u WAIT_TRIES -u WAIT_SLEEP -u LOG_FILE \
+      bash -u -c 'source "$1"; printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$MODE" "$SKIP_HOST" "$SKIP_CONTAINERS" "$SITE_URL" "$COMPOSE_PROJECT" "$CHECK_ESPO_API" "$WAIT_TRIES" "$WAIT_SLEEP" "$LOG_FILE"' _ "$script"
+    [ "$status" -eq 0 ]
+    [ "$output" = "report|0||||1|36|5|/var/log/$component-patch.log" ]
+
+    run env MODE=apply SKIP_HOST=1 SKIP_CONTAINERS=first,second SITE_URL=http://localhost \
+      COMPOSE_PROJECT=project CHECK_ESPO_API=0 WAIT_TRIES=2 WAIT_SLEEP=0 LOG_FILE=/tmp/patch-test.log \
+      bash -u -c 'source "$1"; printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$MODE" "$SKIP_HOST" "$SKIP_CONTAINERS" "$SITE_URL" "$COMPOSE_PROJECT" "$CHECK_ESPO_API" "$WAIT_TRIES" "$WAIT_SLEEP" "$LOG_FILE"' _ "$script"
+    [ "$status" -eq 0 ]
+    [ "$output" = 'apply|1|first,second|http://localhost|project|0|2|0|/tmp/patch-test.log' ]
+  done
+}
+
+@test "the embedded package patching logic remains consistent across scripts" {
+  for component in brotli nginx openssl; do
+    awk '
+      /^# BEGIN SHARED PACKAGE PATCHER$/ { begin++; inside=1; next }
+      /^# END SHARED PACKAGE PATCHER$/ { end++; inside=0; next }
+      inside { print }
+      END { if (begin != 1 || end != 1 || inside) exit 1 }
+    ' "$BATS_TEST_DIRNAME/../scripts/security/patch-$component.sh" > "$BATS_TEST_TMPDIR/$component.common"
+    [ -s "$BATS_TEST_TMPDIR/$component.common" ]
+  done
+  cmp "$BATS_TEST_TMPDIR/brotli.common" "$BATS_TEST_TMPDIR/nginx.common"
+  cmp "$BATS_TEST_TMPDIR/brotli.common" "$BATS_TEST_TMPDIR/openssl.common"
+}
+
+@test "shared Compose operations remain consistent across all four patchers" {
+  for component in brotli nginx openssl php; do
+    awk '
+      /^# BEGIN SHARED COMPOSE OPERATIONS$/ { begin++; inside=1; next }
+      /^# END SHARED COMPOSE OPERATIONS$/ { end++; inside=0; next }
+      inside { print }
+      END { if (begin != 1 || end != 1 || inside) exit 1 }
+    ' "$BATS_TEST_DIRNAME/../scripts/security/patch-$component.sh" > "$BATS_TEST_TMPDIR/$component.compose"
+    [ -s "$BATS_TEST_TMPDIR/$component.compose" ]
+  done
+  for component in nginx openssl php; do
+    cmp "$BATS_TEST_TMPDIR/brotli.compose" "$BATS_TEST_TMPDIR/$component.compose"
+  done
+}
+
+@test "package patchers require Compose configuration files to exist" {
+  CPROJ=project
+  CWD="$BATS_TEST_TMPDIR"
+  CCONFIG="$BATS_TEST_TMPDIR/compose.yml"
+  run compose_set
+  [ "$status" -ne 0 ]
+  touch "$CCONFIG"
+  compose_set
+  [ "${CARGS[*]}" = "-p project --project-directory $CWD -f $CCONFIG" ]
+}
+
+@test "package inventory includes held installed packages but not removed ones" {
+  result="$(printf '%s\n' 'ii |libbrotli1:amd64|1.0.9-2' \
+    'hi |brotli|1.0.9-2' 'rc |brotli|1.0.9-1' | filter_packages)"
+  [[ "$result" == *'libbrotli1:amd64|1.0.9-2'* ]]
+  [[ "$result" == *'brotli|1.0.9-2'* ]]
+  [[ "$result" != *'brotli|1.0.9-1'* ]]
+}
+
+@test "package inventory rejects a partially configured or broken target package" {
+  run filter_packages <<< 'iF |libbrotli1|1.0.9-2'
+  [ "$status" -ne 0 ]
+  run filter_packages <<< 'iiR|libbrotli1|1.0.9-2'
+  [ "$status" -ne 0 ]
+}
+
+@test "site discovery uses the project's published port and nginx hostname" {
+  SITE_URL=''
+  CHECK_ESPO_API=1
+  docker() {
+    case "$1 $2" in
+      'ps -q') echo front ;;
+      'inspect front')
+        printf '%s\n' '{"Config":{"Env":["NGINX_HOST=crm.example.test"],"Labels":{"com.docker.compose.service":"front"}},"NetworkSettings":{"Ports":{"443/tcp":[{"HostIp":"0.0.0.0","HostPort":"8443"}]}}}' ;;
+      *) return 1 ;;
+    esac
+  }
+  http_code() {
+    [ "$PROBE_URL" = 'https://crm.example.test:8443' ] &&
+      [ "$PROBE_RESOLVE" = 'crm.example.test:8443:127.0.0.1' ] || return 1
+    echo 200
+  }
+  select_project_site project
+  [ "$PROBE_URL" = 'https://crm.example.test:8443' ]
+  [ "$PROBE_RESOLVE" = 'crm.example.test:8443:127.0.0.1' ]
+  [ "$PROBE_SERVICE" = front ]
+  [ "$BASE_ROOT" = 200 ]
+}
+
+@test "site discovery tries other project endpoints when the API baseline fails" {
+  SITE_URL=''
+  CHECK_ESPO_API=1
+  docker() {
+    case "$1 $2" in
+      'ps -q') echo front ;;
+      'inspect front')
+        printf '%s\n' '{"Config":{"Env":[]},"NetworkSettings":{"Ports":{"443/tcp":[{"HostIp":"127.0.0.1","HostPort":"8443"}],"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]}}}' ;;
+      *) return 1 ;;
+    esac
+  }
+  http_code() {
+    case "$PROBE_URL" in
+      http://127.0.0.1:8080) echo 200 ;;
+      *) echo 404 ;;
+    esac
+  }
+  select_project_site project
+  [ "$PROBE_URL" = 'http://127.0.0.1:8080' ]
+  [ -z "$PROBE_RESOLVE" ]
+  [ "$BASE_ROOT" = 200 ]
+}
+
+@test "nginx reload finds a recreated front service on a nonstandard port" {
+  PROBE_SERVICE=front
+  docker() {
+    case "$1 $2" in
+      'ps -q')
+        [[ "$*" != *'com.docker.compose.service=front'* ]] || echo new-front ;;
+      'exec new-front') echo "$*" >> "$BATS_TEST_TMPDIR/nginx-calls" ;;
+      *) return 1 ;;
+    esac
+  }
+  reload_project_nginx project
+  grep -Fx 'exec new-front nginx -s reload' "$BATS_TEST_TMPDIR/nginx-calls"
+}
+
+mock_group() {
+  SITE_URL=http://127.0.0.1
+  COMPOSE_PROJECT=project
+  RUN_ID=test
+  GROUP_SEQUENCE=0
+  GROUP_PACKAGES=(libbrotli1)
+  docker() {
+    case "$1 $2" in
+      'image inspect')
+        case "$3" in
+          example:tag) echo sha256:old ;;
+          local/security-backup:*) return 1 ;;
+          local/security-patch:*)
+            [ -e "$BATS_TEST_TMPDIR/built" ] || return 1
+            echo sha256:new ;;
+        esac ;;
+      'ps -aq') printf 'first\nsecond\n' ;;
+      'ps -q') echo one ;;
+      'inspect first'|'inspect second') echo example:tag ;;
+      'run --rm') echo 'debian bookworm' ;;
+      'tag '*)
+        echo "$*" >> "$BATS_TEST_TMPDIR/tags" ;;
+      *) return 1 ;;
+    esac
+  }
+  image_packages() { echo 'libbrotli1|1.0.9-2'; }
+  target_packages() { echo 'libbrotli1|1.0.9-2'; }
+  target_os() { echo 'debian bookworm'; }
+  compose_info() {
+    CPROJ=project; CSVC="$1"; CWD="$BATS_TEST_TMPDIR"; CCONFIG=config
+  }
+  compose_set() { :; }
+  compose_image_matches() { :; }
+  compose_config_matches() { CONFIG_HASH=fixture; }
+  compose_current_hash() { echo fixture; }
+  site_baseline() { BASE_ROOT=200; }
+  build_image() { touch "$BATS_TEST_TMPDIR/built"; }
+  compose_up() { echo "$CSVC" >> "$BATS_TEST_TMPDIR/recreations"; }
+  wait_service() { :; }
+  reload_project_nginx() { :; }
+  site_verified() {
+    if [ ! -e "$BATS_TEST_TMPDIR/first-check" ]; then
+      touch "$BATS_TEST_TMPDIR/first-check"
+      return 0
+    fi
+    if [ ! -e "$BATS_TEST_TMPDIR/failure" ]; then
+      touch "$BATS_TEST_TMPDIR/failure"
+      return 1
+    fi
+    return 0
+  }
+}
+
+@test "a regression restores both services and the original image tag" {
+  mock_group
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -ne 0 ]
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/recreations" | tr -d ' ')" = 4 ]
+  grep -Fx 'tag sha256:old example:tag' "$BATS_TEST_TMPDIR/tags"
+  grep -F 'original services restored and verified' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "baseline failure prevents image tagging and recreation" {
+  mock_group
+  site_baseline() { return 1; }
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -ne 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/tags" ]
+  [ ! -e "$BATS_TEST_TMPDIR/recreations" ]
+  grep -F 'baseline' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "automatic discovery failure leaves the image and services unchanged" {
+  mock_group
+  SITE_URL=''
+  COMPOSE_PROJECT=''
+  select_project_site() { return 1; }
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -ne 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/tags" ]
+  [ ! -e "$BATS_TEST_TMPDIR/recreations" ]
+  grep -F 'no usable site or EspoCRM API baseline' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "automatic project selection verifies each project and rollback against its own site" {
+  mock_group
+  SITE_URL=''
+  COMPOSE_PROJECT=''
+  compose_info() {
+    CPROJ="project-$1"; CSVC="$1"; CWD="$BATS_TEST_TMPDIR"; CCONFIG=config
+  }
+  select_project_site() {
+    PROBE_URL="http://$1"; PROBE_RESOLVE="resolve-$1"; PROBE_SERVICE="front-$1"
+    BASE_ROOT="$1"
+  }
+  site_verified() {
+    echo "$CSVC|$PROBE_URL|$PROBE_RESOLVE|$PROBE_SERVICE|$BASE_ROOT" >> "$BATS_TEST_TMPDIR/sites"
+    [ "$PROBE_URL" = "http://project-$CSVC" ] &&
+      [ "$PROBE_RESOLVE" = "resolve-project-$CSVC" ] &&
+      [ "$PROBE_SERVICE" = "front-project-$CSVC" ] &&
+      [ "$BASE_ROOT" = "project-$CSVC" ] || return 1
+    [ "$(wc -l < "$BATS_TEST_TMPDIR/sites" | tr -d ' ')" != 2 ]
+  }
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -ne 0 ]
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/sites" | tr -d ' ')" = 4 ]
+  grep -F 'original services restored and verified' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "an explicit project filter rejects other projects before tagging" {
+  mock_group
+  compose_info() { CPROJ=other; CSVC="$1"; CWD="$BATS_TEST_TMPDIR"; CCONFIG=config; }
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -ne 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/tags" ]
+  grep -F 'project is other' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "a custom site requires an explicit project filter" {
+  mock_group
+  COMPOSE_PROJECT=''
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -ne 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/tags" ]
+  grep -F 'set COMPOSE_PROJECT when overriding SITE_URL' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "an extra container sharing the tag prevents retagging" {
+  mock_group
+  run patch_image_group example:tag sha256:old first
+  [ "$status" -ne 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/tags" ]
+  grep -F 'another container uses this image reference' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "digest-pinned images are left for manual handling" {
+  mock_group
+  run patch_image_group example@sha256:abc sha256:old first
+  [ "$status" -ne 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/tags" ]
+  grep -F 'digest-pinned' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "rollback failures are explicitly reported" {
+  mock_group
+  compose_up() {
+    if [ -e "$BATS_TEST_TMPDIR/failure" ]; then return 1; fi
+    echo "$CSVC" >> "$BATS_TEST_TMPDIR/recreations"
+  }
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -ne 0 ]
+  grep -F 'rollback NOT VERIFIED' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "a tag moved since container creation is not overwritten" {
+  mock_group
+  docker() {
+    if [ "$1 $2 $3" = 'image inspect example:tag' ]; then echo sha256:other; else return 1; fi
+  }
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -ne 0 ]
+  grep -F 'image tag differs from running image' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "changed Compose configuration prevents retagging" {
+  mock_group
+  compose_config_matches() { return 1; }
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -ne 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/tags" ]
+  grep -F 'Compose configuration differs' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "Compose changes during rollback are not applied to containers" {
+  mock_group
+  compose_current_hash() {
+    if [ -e "$BATS_TEST_TMPDIR/failure" ]; then echo changed; else echo fixture; fi
+  }
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -ne 0 ]
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/recreations" | tr -d ' ')" = 2 ]
+  grep -F 'rollback NOT VERIFIED' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "Dockerfile builds from the preserved local tag" {
+  old="sha256:$(printf '%064d' 0)"
+  docker() {
+    case "$1 $2" in
+      'image inspect')
+        if [ "$3" = local/security-backup:brotli-test-1 ]; then
+          echo "$old"
+        elif [[ "$5" == *Architecture* ]]; then
+          echo linux/amd64
+        fi ;;
+      'build --pull=false')
+        for last in "$@"; do :; done
+        cp "$last/Dockerfile" "$BATS_TEST_TMPDIR/Dockerfile"
+        return 1 ;;
+      *) return 1 ;;
+    esac
+  }
+  run build_image "$old" local/security-patch:brotli-test-1 \
+    local/security-backup:brotli-test-1 libbrotli1
+  [ "$status" -ne 0 ]
+  grep -Fx 'FROM local/security-backup:brotli-test-1' "$BATS_TEST_TMPDIR/Dockerfile"
+}
+
+@test "running container verification rejects missing target packages" {
+  GROUP_PACKAGES=(libbrotli1 brotli)
+  ROLLBACK_IMAGE=old
+  WAIT_TRIES=1
+  WAIT_SLEEP=0
+  docker() {
+    case "$1 $2" in
+      'ps -q') echo container ;;
+      'inspect container')
+        case "$4" in
+          '{{.Image}}') echo new ;;
+          *) echo running/false/none ;;
+        esac ;;
+    esac
+  }
+  target_os() { echo 'debian bookworm'; }
+  target_packages() { echo 'libbrotli1|1.0.9-2+deb12u1'; }
+  binary_owner_ok() { :; }
+  run wait_service project app new
+  [ "$status" -ne 0 ]
+}
+
+@test "rollback verification rejects changed package state on the original image" {
+  ROLLBACK_IMAGE=old
+  ROLLBACK_OS='debian bookworm'
+  ROLLBACK_SNAPSHOT='libbrotli1|1.0.9-2'
+  WAIT_TRIES=1
+  WAIT_SLEEP=0
+  docker() {
+    case "$1 $2" in
+      'ps -q') echo container ;;
+      'inspect container')
+        case "$4" in
+          '{{.Image}}') echo old ;;
+          *) echo running/false/none ;;
+        esac ;;
+    esac
+  }
+  target_os() { echo 'debian bookworm'; }
+  target_packages() { echo 'libbrotli1|1.0.9-2+deb12u1'; }
+  binary_owner_ok() { :; }
+  run wait_service project app old
+  [ "$status" -ne 0 ]
+}

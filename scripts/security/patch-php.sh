@@ -595,12 +595,32 @@ site_settles() {   # site_settles <project> <path> <code before>
 backup_name() { echo "php2shell-backup/$(echo "${1%%@*}" | tr 'A-Z' 'a-z' | tr '/:' '__' | tr -cd 'a-z0-9_.-')"; }
 
 CARGS=(); CPROJ=""; CSVC=""; CWD=""; CCONFIG=""
-compose_set() {   # restore a saved Compose context without reading a container
-  local f files=()
-  CARGS=(-p "$CPROJ"); [ -n "$CWD" ] && CARGS+=(--project-directory "$CWD")
+# BEGIN SHARED COMPOSE OPERATIONS
+compose_context_args() {
+  local strict="$1" f files=()
+  CARGS=(-p "$CPROJ")
+  if [ "$strict" = 1 ] || [ -n "$CWD" ]; then
+    CARGS+=(--project-directory "$CWD")
+  fi
   IFS=',' read -ra files <<< "$CCONFIG"
-  for f in "${files[@]}"; do [ -n "$f" ] && CARGS+=(-f "$f"); done
+  for f in "${files[@]}"; do
+    if [ "$strict" = 1 ]; then
+      [ -f "$f" ] || return 1
+    else
+      [ -n "$f" ] || continue
+    fi
+    CARGS+=(-f "$f")
+  done
   return 0
+}
+
+compose_recreate_service() {
+  docker compose "${CARGS[@]}" up -d --no-deps --no-build --force-recreate --pull never "$CSVC"
+}
+# END SHARED COMPOSE OPERATIONS
+
+compose_set() {   # restore a saved Compose context without reading a container
+  compose_context_args 0
 }
 compose_info() {   # compose_info <container> -> sets CARGS/CPROJ/CSVC (read BEFORE recreating), 1 if not compose
   local c="$1"
@@ -610,7 +630,7 @@ compose_info() {   # compose_info <container> -> sets CARGS/CPROJ/CSVC (read BEF
   compose_set
 }
 compose_up() {   # recreate CSVC from the locally tagged image, never pulling or building
-  docker compose "${CARGS[@]}" up -d --no-deps --no-build --force-recreate --pull never "$CSVC" >&2
+  compose_recreate_service >&2
 }
 
 wait_service() {   # wait_service <project> <service> <expected php version> <expected image ID>
