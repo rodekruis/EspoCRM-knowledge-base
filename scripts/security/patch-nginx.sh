@@ -168,7 +168,7 @@ host_restart_services() {
   while read -r unit _; do
     case "$unit" in
       nginx.service)
-        if [ "$COMPONENT" = nginx ] && ! nginx -t; then
+        if ! nginx -t; then
           log "nginx configuration test failed; not restarting nginx"
           failed=1; continue
         fi

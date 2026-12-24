@@ -103,6 +103,48 @@ setup() {
   [ "$status" -ne 0 ]
 }
 
+@test "invalid nginx configuration prevents host restart for every component" {
+  systemctl() {
+    case "$1" in
+      list-units) printf '%s\n' 'nginx.service loaded active running' 'apache2.service loaded active running' ;;
+      restart) echo "restart $2" >> "$BATS_TEST_TMPDIR/restarts" ;;
+      *) return 1 ;;
+    esac
+  }
+  nginx() { [ "$1" = -t ] && return 1; }
+  pgrep() { return 1; }
+  log() { echo "$*"; }
+  for COMPONENT in brotli nginx openssl; do
+    : > "$BATS_TEST_TMPDIR/restarts"
+    run host_restart_services
+    [ "$status" -ne 0 ]
+    [[ "$output" == *'nginx configuration test failed; not restarting nginx'* ]]
+    ! grep -Fx 'restart nginx.service' "$BATS_TEST_TMPDIR/restarts"
+    if [ "$COMPONENT" = nginx ]; then
+      [ ! -s "$BATS_TEST_TMPDIR/restarts" ]
+    else
+      grep -Fx 'restart apache2.service' "$BATS_TEST_TMPDIR/restarts"
+    fi
+  done
+}
+
+@test "valid nginx configuration is tested before host restart for every component" {
+  systemctl() {
+    case "$1" in
+      list-units) printf '%s\n' 'nginx.service loaded active running' ;;
+      restart) echo "restart $2" >> "$BATS_TEST_TMPDIR/nginx-calls" ;;
+      *) return 1 ;;
+    esac
+  }
+  nginx() { echo "nginx $*" >> "$BATS_TEST_TMPDIR/nginx-calls"; }
+  for COMPONENT in brotli nginx openssl; do
+    : > "$BATS_TEST_TMPDIR/nginx-calls"
+    run host_restart_services
+    [ "$status" -eq 0 ]
+    [ "$(cat "$BATS_TEST_TMPDIR/nginx-calls")" = "$(printf 'nginx -t\nrestart nginx.service')" ]
+  done
+}
+
 @test "site discovery uses the project's published port and nginx hostname" {
   SITE_URL=''
   CHECK_ESPO_API=1

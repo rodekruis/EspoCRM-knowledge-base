@@ -168,6 +168,9 @@ These checks cover distribution packages, not statically linked or vendored copi
 
 `MODE=apply` is the default. It upgrades only installed target packages and necessary
 dependencies, and may restart active nginx, Apache or PHP-FPM services. Plan for downtime.
+Before a script-initiated host nginx restart, the scripts test its configuration and report a
+failure instead of restarting nginx if the test fails. Package upgrades may restart services
+independently.
 It checks for deleted nginx executables or mapped old libraries on the host; inaccessible
 processes and processes still using old files require manual attention. Review other services
 and static copies separately. `MODE=report` does not upgrade packages or recreate containers,
