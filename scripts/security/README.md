@@ -205,6 +205,7 @@ log, image tag and services and recover manually if necessary. Digest-pinned, no
 scaled, mixed-image, stopped or otherwise shared references, changed Compose configurations,
 and unavailable baselines require manual intervention. Compose's running configuration hash
 must match the current configuration, including environment and mounts, before recreation.
+Equivalent Docker image reference spellings are treated as the same shared tag.
 Compose files are not edited. Check the summary and retained backup tag; the original Compose
 configuration and image must be available for rollback. A future pull or build of the original
 mutable tag can replace the patch; incorporate the update into your normal image build process.

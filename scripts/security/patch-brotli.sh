@@ -303,6 +303,29 @@ do_host() {
 
 label() { docker inspect "$1" -f "{{index .Config.Labels \"$2\"}}"; }
 
+normalize_image_reference() {
+  local ref="$1" domain remote first last
+  [[ -n "$ref" && "$ref" != *[[:space:]]* && "$ref" != *'|'* && "$ref" != *@* ]] || return 1
+  if [[ "$ref" != */* ]]; then
+    domain=docker.io
+    remote="library/$ref"
+  else
+    first="${ref%%/*}"
+    case "$first" in
+      index.docker.io) domain=docker.io; remote="${ref#*/}" ;;
+      localhost|*.*|*:*|*[A-Z]*) domain="$first"; remote="${ref#*/}" ;;
+      *) domain=docker.io; remote="$ref" ;;
+    esac
+    if [ "$domain" = docker.io ] && [[ "$remote" != */* ]]; then
+      remote="library/$remote"
+    fi
+  fi
+  [ -n "$remote" ] || return 1
+  last="${remote##*/}"
+  [[ "$last" == *:* ]] || remote="$remote:latest"
+  printf '%s/%s\n' "$domain" "$remote"
+}
+
 # BEGIN SHARED COMPOSE OPERATIONS
 compose_context_args() {
   local strict="$1" f files=()
@@ -341,8 +364,12 @@ compose_set() {
 }
 
 compose_image_matches() {
-  docker compose "${CARGS[@]}" config --format json |
-    python3 -c 'import json,sys; c=json.load(sys.stdin); sys.exit(c["services"][sys.argv[1]].get("image") != sys.argv[2])' "$CSVC" "$1"
+  local configured expected
+  configured="$(docker compose "${CARGS[@]}" config --format json |
+    python3 -c 'import json,sys; image=json.load(sys.stdin)["services"][sys.argv[1]].get("image"); print(image) if isinstance(image, str) and image else sys.exit(1)' "$CSVC")" || return 1
+  configured="$(normalize_image_reference "$configured")" || return 1
+  expected="$(normalize_image_reference "$1")" || return 1
+  [ "$configured" = "$expected" ]
 }
 
 compose_current_hash() {
@@ -607,10 +634,12 @@ interrupt_image_group() {
 
 patch_image_group() {
   local ref="$1" old="$2"; shift 2
-  local containers=("$@") c id configured count i backup newtag new snapshot initial_snapshot os initial_os codename initial_codename os_text current rollout_last
+  local containers=("$@") c id configured normalized_ref count i backup newtag new snapshot initial_snapshot os initial_os codename initial_codename os_text current rollout_last
   local projects=() services=() workdirs=() configs=() hashes=() urls=() resolves=() fronts=() baselines=() allids
   local -a packages
   [[ "$ref" != *@* ]] || { flag "CTR   $ref MANUAL: digest-pinned image"; return 1; }
+  normalized_ref="$(normalize_image_reference "$ref")" ||
+    { flag "CTR   $ref MANUAL: cannot normalize image reference"; return 1; }
   [ -z "$SITE_URL" ] || [ -n "$COMPOSE_PROJECT" ] || {
     flag "CTR   $ref MANUAL: set COMPOSE_PROJECT when overriding SITE_URL"; return 1;
   }
@@ -628,7 +657,10 @@ patch_image_group() {
   for id in $allids; do
     configured="$(docker inspect "$id" -f '{{.Config.Image}}')" ||
       { flag "CTR   $ref FAILED: cannot inspect container $id"; return 1; }
-    [ "$configured" = "$ref" ] || continue
+    [[ "$configured" != *@* && ! "$configured" =~ ^(sha256:)?[a-f0-9]{64}$ ]] || continue
+    configured="$(normalize_image_reference "$configured")" ||
+      { flag "CTR   $ref MANUAL: cannot normalize image reference for container $id"; return 1; }
+    [ "$configured" = "$normalized_ref" ] || continue
     count=0
     for c in "${containers[@]}"; do [ "$c" = "$id" ] && count=1; done
     [ "$count" = 1 ] || { flag "CTR   $ref MANUAL: another container uses this image reference"; return 1; }
@@ -731,6 +763,10 @@ do_containers() {
     if [ "$BAD_PACKAGES" = 0 ]; then add "CTR   $name PATCHED"; continue; fi
     if [ "$MODE" != apply ]; then flag "CTR   $name VULNERABLE"; continue; fi
     ref="$(docker inspect "$id" -f '{{.Config.Image}}')" || { flag "CTR   $name FAILED: image reference"; continue; }
+    if [[ "$ref" = *@* || "$ref" =~ ^(sha256:)?[a-f0-9]{64}$ ]]; then
+      flag "CTR   $name MANUAL: digest-pinned image or image ID"; continue
+    fi
+    ref="$(normalize_image_reference "$ref")" || { flag "CTR   $name MANUAL: cannot normalize image reference"; continue; }
     image="$(docker inspect "$id" -f '{{.Image}}')" || { flag "CTR   $name FAILED: image ID"; continue; }
     key="$ref|$image"
     groups["$key"]+="$id "

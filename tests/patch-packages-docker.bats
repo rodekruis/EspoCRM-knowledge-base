@@ -159,6 +159,33 @@ prepare_fixture() {
   [ "$(docker compose -p "$project" -f "$compose" ps -q daemon)" = "$daemon" ]
 }
 
+@test "a stopped container with an equivalent image reference prevents retagging" {
+  docker tag python:3.11-slim "$ref"
+  old="$(docker image inspect "$ref" -f '{{.Id}}')"
+  cat > "$compose" <<EOF
+services:
+  app:
+    image: $ref
+    command: ["sleep", "infinity"]
+  daemon:
+    image: docker.io/library/$ref
+    command: ["sleep", "infinity"]
+EOF
+  docker compose -p "$project" -f "$compose" up -d --pull never
+  app="$(docker compose -p "$project" -f "$compose" ps -q app)"
+  daemon="$(docker compose -p "$project" -f "$compose" ps -q daemon)"
+  docker compose -p "$project" -f "$compose" stop daemon
+  [ "$(docker inspect "$app" -f '{{.Config.Image}}')" = "$ref" ]
+  [ "$(docker inspect "$daemon" -f '{{.Config.Image}}')" = "docker.io/library/$ref" ]
+  flag() { echo "$*"; }
+  run patch_image_group "$ref" "$old" "$app"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'another container uses this image reference'* ]]
+  [ "$(docker image inspect "$ref" -f '{{.Id}}')" = "$old" ]
+  [ "$(docker compose -p "$project" -f "$compose" ps -q app)" = "$app" ]
+  ! docker image inspect "$backup" >/dev/null 2>&1
+}
+
 @test "real image build and failed two-service rollout restore the original image" {
   prepare_fixture
   site_verified() {
@@ -210,7 +237,7 @@ prepare_fixture() {
 
 @test "real image build deploys both services and retains the original image" {
   prepare_fixture
-  run patch_image_group "$ref" "$old" "$app" "$daemon"
+  run patch_image_group "docker.io/library/$ref" "$old" "$app" "$daemon"
   [ "$status" -eq 0 ]
   new="$(docker image inspect "$ref" -f '{{.Id}}')"
   [ "$new" != "$old" ]

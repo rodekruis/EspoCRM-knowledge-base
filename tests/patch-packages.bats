@@ -77,6 +77,52 @@ setup() {
   done
 }
 
+@test "image references normalize Docker Hub aliases and default tags" {
+  for ref in nginx nginx:latest docker.io/nginx library/nginx:latest \
+    docker.io/library/nginx index.docker.io/library/nginx:latest; do
+    [ "$(normalize_image_reference "$ref")" = docker.io/library/nginx:latest ]
+  done
+  [ "$(normalize_image_reference nginx:stable)" = docker.io/library/nginx:stable ]
+  [ "$(normalize_image_reference team/app)" = docker.io/team/app:latest ]
+  [ "$(normalize_image_reference localhost:5000/team/app)" = localhost:5000/team/app:latest ]
+  [ "$(normalize_image_reference registry.example/team/app:v1)" = registry.example/team/app:v1 ]
+  [ "$(normalize_image_reference '[::1]:5000/team/app')" = '[::1]:5000/team/app:latest' ]
+  run normalize_image_reference 'nginx@sha256:abc'
+  [ "$status" -ne 0 ]
+}
+
+@test "Compose image comparison accepts aliases but not different tags" {
+  CARGS=(); CSVC=app
+  docker() { printf '{"services":{"app":{"image":"%s"}}}\n' "$COMPOSE_IMAGE"; }
+  COMPOSE_IMAGE=index.docker.io/library/nginx:stable
+  compose_image_matches nginx:stable
+  run compose_image_matches nginx:latest
+  [ "$status" -ne 0 ]
+}
+
+@test "running containers using equivalent image names are grouped together" {
+  MODE=apply; SKIP_CONTAINERS=''; SUMMARY=()
+  docker() {
+    case "$1 $2" in
+      'info ') return 0 ;;
+      'ps --no-trunc') printf 'first one\nsecond two\n' ;;
+      'inspect first')
+        if [ "$4" = '{{.Config.Image}}' ]; then echo example:tag; else echo sha256:old; fi ;;
+      'inspect second')
+        if [ "$4" = '{{.Config.Image}}' ]; then echo docker.io/library/example:tag; else echo sha256:old; fi ;;
+      *) return 1 ;;
+    esac
+  }
+  target_os() { echo 'debian bookworm'; }
+  target_packages() { echo 'libbrotli1|1.0.9-2'; }
+  inspect_packages() { PACKAGE_NAMES=(libbrotli1); BAD_PACKAGES=1; UNKNOWN_PACKAGES=0; }
+  binary_owner_ok() { return 0; }
+  patch_image_group() { echo "$*" >> "$BATS_TEST_TMPDIR/groups"; }
+  do_containers
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/groups" | tr -d ' ')" = 1 ]
+  grep -Fx 'docker.io/library/example:tag sha256:old first second' "$BATS_TEST_TMPDIR/groups"
+}
+
 @test "package patchers require Compose configuration files to exist" {
   CPROJ=project
   CWD="$BATS_TEST_TMPDIR"
@@ -233,7 +279,12 @@ mock_group() {
           '{{.State.Status}}/{{.State.Restarting}}/{{.Image}}')
             [ "${ORIGINAL_RUNNING:-0}" = 1 ] || return 1
             echo 'running/false/sha256:old' ;;
-          *) echo example:tag ;;
+          *)
+            if [ "$2" = second ] && [ -n "${SECOND_IMAGE_REF:-}" ]; then
+              echo "$SECOND_IMAGE_REF"
+            else
+              echo example:tag
+            fi ;;
         esac ;;
       'run --rm') echo 'debian bookworm' ;;
       'tag '*)
@@ -465,6 +516,23 @@ mock_group() {
   [ "$status" -ne 0 ]
   [ ! -e "$BATS_TEST_TMPDIR/tags" ]
   grep -F 'another container uses this image reference' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "an excluded container using an image alias prevents retagging" {
+  mock_group
+  SECOND_IMAGE_REF=docker.io/library/example:tag
+  run patch_image_group example:tag sha256:old first
+  [ "$status" -ne 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/tags" ]
+  grep -F 'another container uses this image reference' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "an excluded container using a different tag does not block retagging" {
+  mock_group
+  SECOND_IMAGE_REF=docker.io/library/example:other
+  run patch_image_group example:tag sha256:old first
+  [ "$status" -eq 0 ]
+  grep -Fx 'tag sha256:new example:tag' "$BATS_TEST_TMPDIR/tags"
 }
 
 @test "digest-pinned images are left for manual handling" {
