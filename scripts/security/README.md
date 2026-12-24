@@ -55,8 +55,7 @@ The following CVEs were addressed in three PHP security releases.
 - CVE-2026-150691 — OPcache JIT memory corruption.
 
 **Azure portal:** Open the VM's **Run command** > **RunShellScript**, paste the complete script,
-and set `MODE=report` in its settings block before running it. For containers, also set
-`COMPOSE_PROJECT` and `SITE_URL`. Review the summary, then change to `MODE=apply` and run again.
+and set `MODE=report` in its settings block before running it. Review the summary, then change to `MODE=apply` and run again.
 
 **SSH:** Download the script and run a report:
 
