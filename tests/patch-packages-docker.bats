@@ -1,6 +1,7 @@
 #!/usr/bin/env bats
 
 setup() {
+  fixture_owned=0
   [ "${RUN_DOCKER_TESTS:-0}" = 1 ] || skip "set RUN_DOCKER_TESTS=1 to run the isolated Docker integration test"
   command -v docker >/dev/null
   docker info >/dev/null
@@ -15,9 +16,16 @@ setup() {
   patched="local/security-patch:openssl-${RUN_ID}-1"
   compose="$BATS_TEST_TMPDIR/compose.yml"
   for image in "$ref" "$backup" "$patched"; do
-    ! docker image inspect "$image" >/dev/null 2>&1
+    if docker image inspect "$image" >/dev/null 2>&1; then
+      echo "Fixture image already exists: $image" >&2
+      return 1
+    fi
   done
-  [ -z "$(docker ps -aq --filter "label=com.docker.compose.project=$project")" ]
+  existing="$(docker ps -aq --filter "label=com.docker.compose.project=$project")" || return 1
+  if [ -n "$existing" ]; then
+    echo "Fixture Compose project already exists: $project" >&2
+    return 1
+  fi
   fixture_owned=1
   cat > "$compose" <<EOF
 services:
@@ -68,6 +76,26 @@ prepare_fixture() {
   done
   select_project_site "$project"
   [ "$(http_code /)" = 200 ]
+}
+
+@test "fixture setup refuses to claim an existing image" {
+  fixture_owned=0
+  docker() {
+    case "${1:-} ${2:-}" in
+      'info '| 'image inspect') return 0 ;;
+      *) echo "$*" >> "$BATS_TEST_TMPDIR/unexpected-docker"; return 1 ;;
+    esac
+  }
+  attempt_setup() {
+    fixture_owned=0
+    if setup; then return 99; fi
+    [ "$fixture_owned" = 0 ] || return 98
+    return 7
+  }
+  run attempt_setup
+  [ "$status" -eq 7 ]
+  [[ "$output" == *'Fixture image already exists:'* ]]
+  [ ! -e "$BATS_TEST_TMPDIR/unexpected-docker" ]
 }
 
 @test "each standalone script runs from a file and from standard input" {
@@ -153,6 +181,30 @@ prepare_fixture() {
     [ "$(docker inspect "$id" -f '{{.Image}}')" = "$old" ]
     [ "$(docker inspect "$id" -f '{{.State.Running}}')" = true ]
   done
+  [ "$(http_code /)" = 200 ]
+}
+
+@test "SIGTERM during a real rollout restores the original image and affected service" {
+  prepare_fixture
+  site_verified() {
+    [ "$(http_code /)" = 200 ] || return 1
+    if [ ! -e "$BATS_TEST_TMPDIR/signal-sent" ]; then
+      touch "$BATS_TEST_TMPDIR/signal-sent"
+      kill -TERM "$BASHPID"
+    fi
+    return 0
+  }
+  run patch_image_group "$ref" "$old" "$app" "$daemon"
+  [ "$status" -eq 143 ]
+  [[ "$output" == *'received TERM during rollout'* ]]
+  [[ "$output" == *'original services restored and verified'* ]]
+  [ "$(docker image inspect "$ref" -f '{{.Id}}')" = "$old" ]
+  for service in app daemon; do
+    id="$(docker compose -p "$project" -f "$compose" ps -q "$service")"
+    [ "$(docker inspect "$id" -f '{{.Image}}')" = "$old" ]
+    [ "$(docker inspect "$id" -f '{{.State.Running}}')" = true ]
+  done
+  [ "$(docker compose -p "$project" -f "$compose" ps -q daemon)" = "$daemon" ]
   [ "$(http_code /)" = 200 ]
 }
 

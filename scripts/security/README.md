@@ -192,20 +192,25 @@ reaches the correct virtual host. Set `SKIP_HOST=1` to leave host packages alone
 The scripts build from the existing image rather than pulling a newer application image.
 They retain an original-image backup tag, retag the existing image reference, and recreate
 Compose services without pulling or building from Compose. On failure they attempt and verify
-rollback of the affected group. Digest-pinned, non-Compose, scaled, mixed-image, stopped or
-otherwise shared references, changed Compose configurations, and unavailable baselines require
-manual intervention. Compose's running configuration hash must match the current configuration,
-including environment and mounts, before recreation. Compose files are not edited. Check the
-summary and retained backup tag; the original Compose configuration and image must be available
-for rollback. A future pull or build of the original mutable tag can replace the patch; incorporate
-the update into your normal image build process.
+rollback of the affected group. During rollout, HUP, INT, QUIT and TERM trigger a rollback
+attempt and a signal-specific exit status, unless inherited as ignored by the shell. Further
+catchable signals are ignored during rollback. The log records the backup image and Compose
+context before retagging. SIGKILL, host failure or power loss cannot be trapped; inspect the
+log, image tag and services and recover manually if necessary. Digest-pinned, non-Compose,
+scaled, mixed-image, stopped or otherwise shared references, changed Compose configurations,
+and unavailable baselines require manual intervention. Compose's running configuration hash
+must match the current configuration, including environment and mounts, before recreation.
+Compose files are not edited. Check the summary and retained backup tag; the original Compose
+configuration and image must be available for rollback. A future pull or build of the original
+mutable tag can replace the patch; incorporate the update into your normal image build process.
 
 >After the desired online images have been patched, edit the docker compose file and up -d to revert back to them.
 
 Each script logs to `/var/log/<component>-patch.log` by default (`LOG_FILE` overrides this).
 The result is `0` when no action is identified, `1` when action or verification is needed,
-and `2` for invalid settings, missing prerequisites or lock contention. A successful package
-check does not establish that embedded copies are fixed.
+and `2` for invalid settings, missing prerequisites or lock contention; an interrupted rollout
+exits with `128` plus the signal number. A successful package check does not establish that
+embedded copies are fixed.
 
 Run the BATS tests from the repository root with `bats tests/*.bats`. The optional Docker
 integration tests create an isolated Compose project and build an image using apt; they require

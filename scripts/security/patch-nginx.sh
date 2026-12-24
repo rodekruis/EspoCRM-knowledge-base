@@ -534,9 +534,73 @@ build_image() {
     [ "$(printf '%s\n' "${PACKAGE_NAMES[@]}" | sort)" = "$expected" ]
 }
 
+rollback_image_group() {
+  local current j original_state rollback_failed=0
+  trap '' HUP INT QUIT TERM
+  current="$(docker image inspect "$ref" -f '{{.Id}}')" || {
+    log "$ref: cannot inspect image tag; manual recovery required ($backup)"
+    flag "CTR   $ref FAILED: rollback tag cannot be inspected; manual recovery required ($backup)"
+    return 1
+  }
+  if [ "$current" = "$new" ]; then
+    if ! docker tag "$old" "$ref"; then
+      log "$ref: rollback tag failed; manual recovery required ($backup)"
+      flag "CTR   $ref FAILED: rollback tag failed; manual recovery required ($backup)"
+      return 1
+    fi
+  elif [ "$current" != "$old" ]; then
+    log "$ref: image tag changed during rollout; manual recovery required ($backup)"
+    flag "CTR   $ref FAILED: image tag changed; manual recovery required ($backup)"
+    return 1
+  fi
+  for ((j=0; j<=rollout_last; j++)); do
+    CPROJ="${projects[$j]}"; CSVC="${services[$j]}"; CWD="${workdirs[$j]}"; CCONFIG="${configs[$j]}"
+    PROBE_URL="${urls[$j]}"; PROBE_RESOLVE="${resolves[$j]}"; PROBE_SERVICE="${fronts[$j]}"; BASE_ROOT="${baselines[$j]}"
+    if ! compose_set || [ "$(compose_current_hash)" != "${hashes[$j]}" ]; then
+      rollback_failed=1
+      continue
+    fi
+    original_state="$(docker inspect "${containers[$j]}" \
+      -f '{{.State.Status}}/{{.State.Restarting}}/{{.Image}}' 2>/dev/null)" || original_state=''
+    if [ "$original_state" != "running/false/$old" ]; then
+      log "$ref: restoring $CPROJ/$CSVC"
+      if ! compose_up; then
+        rollback_failed=1
+        continue
+      fi
+    fi
+    if ! wait_service "$CPROJ" "$CSVC" "$old" || ! reload_project_nginx "$CPROJ" ||
+       ! site_verified; then
+      rollback_failed=1
+    fi
+  done
+  if [ "$rollback_failed" = 1 ]; then
+    log "$ref: rollback NOT VERIFIED; manual recovery required ($backup)"
+    flag "CTR   $ref FAILED: rollback NOT VERIFIED; manual recovery required ($backup)"
+    return 1
+  fi
+  if [ "$rollout_last" = -1 ]; then
+    log "$ref: original image tag restored; no service recreation attempted ($backup)"
+    flag "CTR   $ref FAILED: original image tag restored; no service recreation attempted ($backup)"
+  else
+    log "$ref: original services restored and verified ($backup)"
+    flag "CTR   $ref FAILED: original services restored and verified ($backup)"
+  fi
+}
+
+interrupt_image_group() {
+  local signal="$1" status="$2"
+  trap '' HUP INT QUIT TERM
+  log "$ref: received $signal during rollout; attempting rollback ($backup)"
+  if ! rollback_image_group; then
+    log "$ref: interrupted rollback failed; manual recovery required ($backup)"
+  fi
+  exit "$status"
+}
+
 patch_image_group() {
   local ref="$1" old="$2"; shift 2
-  local containers=("$@") c id configured count i j backup newtag new rollback_failed snapshot initial_snapshot os initial_os codename initial_codename os_text current
+  local containers=("$@") c id configured count i backup newtag new snapshot initial_snapshot os initial_os codename initial_codename os_text current rollout_last
   local projects=() services=() workdirs=() configs=() hashes=() urls=() resolves=() fronts=() baselines=() allids
   local -a packages
   [[ "$ref" != *@* ]] || { flag "CTR   $ref MANUAL: digest-pinned image"; return 1; }
@@ -594,37 +658,41 @@ patch_image_group() {
     flag "CTR   $ref FAILED: image build or package verification; original containers unchanged"; return 1
   fi
   new="$(docker image inspect "$newtag" -f '{{.Id}}')" || { flag "CTR   $ref FAILED: image inspection"; return 1; }
-  docker tag "$new" "$ref" || { flag "CTR   $ref FAILED: retagging"; return 1; }
   ROLLBACK_IMAGE="$old"
   ROLLBACK_OS="$initial_os $initial_codename"
   ROLLBACK_SNAPSHOT="$initial_snapshot"
+  rollout_last=-1
+  for ((i=0; i<${#containers[@]}; i++)); do
+    log "$ref: recovery context: backup=$backup project=${projects[$i]} service=${services[$i]} directory=${workdirs[$i]} files=${configs[$i]}"
+  done
+  trap 'interrupt_image_group HUP 129' HUP
+  trap 'interrupt_image_group INT 130' INT
+  trap 'interrupt_image_group QUIT 131' QUIT
+  trap 'interrupt_image_group TERM 143' TERM
+  if ! docker tag "$new" "$ref"; then
+    log "$ref: retagging failed; checking original image"
+    rollback_image_group
+    trap - HUP INT QUIT TERM
+    return 1
+  fi
   for ((i=0; i<${#containers[@]}; i++)); do
     CPROJ="${projects[$i]}"; CSVC="${services[$i]}"; CWD="${workdirs[$i]}"; CCONFIG="${configs[$i]}"
     PROBE_URL="${urls[$i]}"; PROBE_RESOLVE="${resolves[$i]}"; PROBE_SERVICE="${fronts[$i]}"; BASE_ROOT="${baselines[$i]}"
-    if compose_set && [ "$(compose_current_hash)" = "${hashes[$i]}" ] &&
-       compose_up && wait_service "$CPROJ" "$CSVC" "$new" &&
-       reload_project_nginx "$CPROJ" && site_verified; then continue; fi
-    log "$ref: recreation or verification failed; restoring original image"
-    if ! docker tag "$old" "$ref"; then
-      flag "CTR   $ref FAILED: rollback tag failed; manual recovery required ($backup)"; return 1
-    fi
-    rollback_failed=0
-    for ((j=0; j<=i; j++)); do
-      CPROJ="${projects[$j]}"; CSVC="${services[$j]}"; CWD="${workdirs[$j]}"; CCONFIG="${configs[$j]}"
-      PROBE_URL="${urls[$j]}"; PROBE_RESOLVE="${resolves[$j]}"; PROBE_SERVICE="${fronts[$j]}"; BASE_ROOT="${baselines[$j]}"
-      if ! compose_set || [ "$(compose_current_hash)" != "${hashes[$j]}" ] ||
-         ! compose_up || ! wait_service "$CPROJ" "$CSVC" "$old" ||
-         ! reload_project_nginx "$CPROJ" || ! site_verified; then
-        rollback_failed=1
+    if compose_set && [ "$(compose_current_hash)" = "${hashes[$i]}" ]; then
+      rollout_last="$i"
+      log "$ref: recreating $CPROJ/$CSVC"
+      if compose_up && wait_service "$CPROJ" "$CSVC" "$new" &&
+         reload_project_nginx "$CPROJ" && site_verified; then
+        log "$ref: $CPROJ/$CSVC recreated and verified"
+        continue
       fi
-    done
-    if [ "$rollback_failed" = 0 ]; then
-      flag "CTR   $ref FAILED: original services restored and verified ($backup)"
-    else
-      flag "CTR   $ref FAILED: rollback NOT VERIFIED; manual recovery required ($backup)"
     fi
+    log "$ref: recreation or verification failed; restoring original image"
+    rollback_image_group
+    trap - HUP INT QUIT TERM
     return 1
   done
+  trap - HUP INT QUIT TERM
   add "CTR   $ref PATCHED; original image retained as $backup"
 }
 

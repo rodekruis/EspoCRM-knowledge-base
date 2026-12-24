@@ -173,7 +173,12 @@ mock_group() {
     case "$1 $2" in
       'image inspect')
         case "$3" in
-          example:tag) echo sha256:old ;;
+          example:tag)
+            if [ -e "$BATS_TEST_TMPDIR/current-tag" ]; then
+              cat "$BATS_TEST_TMPDIR/current-tag"
+            else
+              echo sha256:old
+            fi ;;
           local/security-backup:*) return 1 ;;
           local/security-patch:*)
             [ -e "$BATS_TEST_TMPDIR/built" ] || return 1
@@ -181,10 +186,30 @@ mock_group() {
         esac ;;
       'ps -aq') printf 'first\nsecond\n' ;;
       'ps -q') echo one ;;
-      'inspect first'|'inspect second') echo example:tag ;;
+      'inspect first'|'inspect second')
+        case "$4" in
+          '{{.State.Status}}/{{.State.Restarting}}/{{.Image}}')
+            [ "${ORIGINAL_RUNNING:-0}" = 1 ] || return 1
+            echo 'running/false/sha256:old' ;;
+          *) echo example:tag ;;
+        esac ;;
       'run --rm') echo 'debian bookworm' ;;
       'tag '*)
-        echo "$*" >> "$BATS_TEST_TMPDIR/tags" ;;
+        if [ "$2" = sha256:new ] && [ "$3" = example:tag ] &&
+           [ "${SIGNAL_STAGE:-}" = before-tag ]; then
+          kill -s "$INJECT_SIGNAL" "$BASHPID"
+        fi
+        if [ "$2" = sha256:old ] && [ "$3" = example:tag ] &&
+           [ "${FAIL_ROLLBACK_TAG:-0}" = 1 ]; then
+          return 1
+        fi
+        echo "$*" >> "$BATS_TEST_TMPDIR/tags"
+        if [ "$3" = example:tag ]; then
+          printf '%s\n' "$2" > "$BATS_TEST_TMPDIR/current-tag"
+          if [ "$2" = sha256:new ] && [ "${SIGNAL_STAGE:-}" = after-tag ]; then
+            kill -s "$INJECT_SIGNAL" "$BASHPID"
+          fi
+        fi ;;
       *) return 1 ;;
     esac
   }
@@ -223,6 +248,108 @@ mock_group() {
   [ "$(wc -l < "$BATS_TEST_TMPDIR/recreations" | tr -d ' ')" = 4 ]
   grep -Fx 'tag sha256:old example:tag' "$BATS_TEST_TMPDIR/tags"
   grep -F 'original services restored and verified' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "termination signals after retag restore the original tag before exiting" {
+  for signal in HUP INT QUIT TERM; do
+    rm -f "$BATS_TEST_TMPDIR/tags" "$BATS_TEST_TMPDIR/current-tag" \
+      "$BATS_TEST_TMPDIR/flags" "$BATS_TEST_TMPDIR/built"
+    mock_group
+    SIGNAL_STAGE=after-tag
+    INJECT_SIGNAL="$signal"
+    case "$signal" in HUP) expected=129 ;; INT) expected=130 ;; QUIT) expected=131 ;; TERM) expected=143 ;; esac
+    run patch_image_group example:tag sha256:old first second
+    [ "$status" -eq "$expected" ]
+    [ "$(cat "$BATS_TEST_TMPDIR/current-tag")" = sha256:old ]
+    [ ! -e "$BATS_TEST_TMPDIR/recreations" ]
+    grep -F 'no service recreation attempted' "$BATS_TEST_TMPDIR/flags"
+  done
+}
+
+@test "a signal before retag does not recreate untouched services" {
+  mock_group
+  SIGNAL_STAGE=before-tag
+  INJECT_SIGNAL=TERM
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -eq 143 ]
+  [ ! -e "$BATS_TEST_TMPDIR/current-tag" ]
+  [ ! -e "$BATS_TEST_TMPDIR/recreations" ]
+  grep -F 'no service recreation attempted' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "an interrupted recreation leaves an unchanged original container intact" {
+  mock_group
+  ORIGINAL_RUNNING=1
+  site_verified() { :; }
+  compose_up() {
+    if [ ! -e "$BATS_TEST_TMPDIR/signal-sent" ]; then
+      touch "$BATS_TEST_TMPDIR/signal-sent"
+      kill -TERM "$BASHPID"
+    fi
+    echo "$CSVC" >> "$BATS_TEST_TMPDIR/recreations"
+  }
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -eq 143 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/current-tag")" = sha256:old ]
+  [ ! -e "$BATS_TEST_TMPDIR/recreations" ]
+  grep -F 'original services restored and verified' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "a signal during recreation restores every attempted service despite a second signal" {
+  mock_group
+  compose_up() {
+    echo "$CSVC" >> "$BATS_TEST_TMPDIR/recreations"
+    if [ "$CSVC" = second ] && [ ! -e "$BATS_TEST_TMPDIR/signal-sent" ]; then
+      touch "$BATS_TEST_TMPDIR/signal-sent"
+      bash -c 'kill -TERM "$1"' _ "$BASHPID"
+    elif [ -e "$BATS_TEST_TMPDIR/signal-sent" ]; then
+      kill -TERM "$BASHPID"
+    fi
+  }
+  site_verified() { :; }
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -eq 143 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/current-tag")" = sha256:old ]
+  [ "$(tr '\n' ' ' < "$BATS_TEST_TMPDIR/recreations")" = 'first second first second ' ]
+  grep -F 'original services restored and verified' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "successful rollout removes its temporary signal handlers" {
+  mock_group
+  site_verified() { :; }
+  signal_after_rollout() {
+    patch_image_group example:tag sha256:old first second || return
+    kill -TERM "$BASHPID"
+  }
+  run signal_after_rollout
+  [ "$status" -eq 143 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/current-tag")" = sha256:new ]
+  [ "$(tr '\n' ' ' < "$BATS_TEST_TMPDIR/recreations")" = 'first second ' ]
+  [ ! -e "$BATS_TEST_TMPDIR/flags" ]
+}
+
+@test "interrupted rollback reports failure when the original tag cannot be restored" {
+  mock_group
+  SIGNAL_STAGE=after-tag
+  INJECT_SIGNAL=TERM
+  FAIL_ROLLBACK_TAG=1
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -eq 143 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/current-tag")" = sha256:new ]
+  [ ! -e "$BATS_TEST_TMPDIR/recreations" ]
+  grep -F 'rollback tag failed; manual recovery required' "$BATS_TEST_TMPDIR/flags"
+}
+
+@test "rollback does not overwrite an image tag changed by another process" {
+  mock_group
+  site_verified() {
+    echo sha256:other > "$BATS_TEST_TMPDIR/current-tag"
+    return 1
+  }
+  run patch_image_group example:tag sha256:old first second
+  [ "$status" -ne 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/current-tag")" = sha256:other ]
+  grep -F 'image tag changed; manual recovery required' "$BATS_TEST_TMPDIR/flags"
 }
 
 @test "baseline failure prevents image tagging and recreation" {
