@@ -190,6 +190,8 @@ reaches the correct virtual host. Set `SKIP_HOST=1` to leave host packages alone
 `SKIP_CONTAINERS` to a comma-separated list of container names.
 
 The scripts build from the existing image rather than pulling a newer application image.
+Package upgrades preserve locally modified dpkg configuration files; review them for any
+security-related configuration changes needed after the upgrade.
 They retain an original-image backup tag, retag the existing image reference, and recreate
 Compose services without pulling or building from Compose. On failure they attempt and verify
 rollback of the affected group. During rollout, HUP, INT, QUIT and TERM trigger a rollback

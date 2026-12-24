@@ -522,7 +522,7 @@ build_image() {
   tmp="$(mktemp -d)" || return 1
   {
     printf 'FROM %s\nUSER root\n' "$source_tag"
-    printf 'RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade'
+    printf 'RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confold --no-install-recommends --only-upgrade'
     printf ' %s' "$@"
     printf '\n'
     [ -z "$user" ] || printf 'USER %s\n' "$user"

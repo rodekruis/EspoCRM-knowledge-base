@@ -474,7 +474,7 @@ mock_group() {
   grep -F 'rollback NOT VERIFIED' "$BATS_TEST_TMPDIR/flags"
 }
 
-@test "Dockerfile builds from the preserved local tag" {
+@test "Dockerfile builds from the preserved local tag and keeps modified conffiles" {
   old="sha256:$(printf '%064d' 0)"
   docker() {
     case "$1 $2" in
@@ -495,6 +495,7 @@ mock_group() {
     local/security-backup:brotli-test-1 libbrotli1
   [ "$status" -ne 0 ]
   grep -Fx 'FROM local/security-backup:brotli-test-1' "$BATS_TEST_TMPDIR/Dockerfile"
+  grep -Fx 'RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confold --no-install-recommends --only-upgrade libbrotli1' "$BATS_TEST_TMPDIR/Dockerfile"
 }
 
 @test "running container verification rejects missing target packages" {
