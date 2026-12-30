@@ -5,7 +5,7 @@ setup() {
   functions_file="$BATS_TEST_TMPDIR/patch-php-functions"
 
   awk '
-    /^(upstream|branch|ver_ge|fixed_for|judge|is_ver|ubuntu_fixed_version|pkg_covers_all_cves|host_modphp_status|host_any_vulnerable|restarted_add|host_restart_php_services|host_mitigate_dirs|host_mitigate|host_sury_repo_present|host_sury_source_conflict|host_sury_source_available|host_write_sury_source|host_install_sury_keyring|host_add_repo|site_settles|compose_set|compose_up|wait_service|patch_image_group|do_host)\(\)/ {
+    /^(upstream|branch|ver_ge|fixed_for|judge|is_ver|ubuntu_fixed_version|pkg_covers_all_cves|host_modphp_status|host_any_vulnerable|restarted_add|host_restart_php_services|host_mitigate_dirs|host_mitigate|host_sury_repo_present|host_sury_source_conflict|host_sury_source_available|host_write_sury_source|host_install_sury_keyring|host_add_repo|site_settles|compose_context_args|compose_recreate_service|compose_set|compose_up|wait_service|patch_image_group|do_host)\(\)/ {
       printing=1
       print
       if ($0 ~ /}[[:space:]]*(#.*)?$/) printing=0
@@ -259,6 +259,19 @@ mock_sury_commands() {
   [ "$status" -ne 0 ]
   run site_settles project / 404
   [ "$status" -eq 0 ]
+}
+
+@test "PHP Compose context still permits missing optional paths" {
+  CPROJ=project
+  CWD=''
+  CCONFIG=''
+  compose_set
+  [ "${CARGS[*]}" = '-p project' ]
+
+  CWD="$BATS_TEST_TMPDIR"
+  CCONFIG="$BATS_TEST_TMPDIR/first.yml,,$BATS_TEST_TMPDIR/second.yml"
+  compose_set
+  [ "${CARGS[*]}" = "-p project --project-directory $CWD -f $BATS_TEST_TMPDIR/first.yml -f $BATS_TEST_TMPDIR/second.yml" ]
 }
 
 @test "compose failure is not retried without pull protection" {
